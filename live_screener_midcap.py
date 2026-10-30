@@ -118,6 +118,13 @@ WS_PONG_TIMEOUT = 20
 # Порог паузы между тактами монитора: больше — процесс был заморожен
 # (Android wake-lock/doze), пишем process_stall для последующего разбора.
 PROCESS_STALL_GAP_SEC = 30.0
+# Догон истории после неудачного seed (DNS/429/таймауты на старте). Без него
+# символ остаётся слепым до 22 закрытых 15m-баров (~5.5ч), потому что 15m
+# история приходит только по WS. Батч ограничивает залп запросов, бэкофф —
+# повторы при лежащей сети.
+RESEED_BATCH = 60
+RESEED_BACKOFF_BASE_SEC = 30.0
+RESEED_BACKOFF_MAX_SEC = 300.0
 
 # Уровень логирования: INFO по умолчанию (без сырых WS-свечей), DEBUG включает детальные дампы
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")  # INFO | DEBUG
@@ -786,6 +793,8 @@ class MidcapScreener:
         self.cooldown_sec = cooldown_sec
         self.stale_exit_sec = stale_exit_sec
         self._reconnect_attempts: int = 0  # подряд неудачных попыток WS реконнекта
+        self._reseed_fail_sweeps: int = 0  # подряд неудачных проходов догона истории
+        self._next_reseed_ts: float = 0.0  # раньше этого времени догон не повторяем
         self._insufficient_history: Counter = Counter()  # оценки, пропущенные за нехваткой истории
         self.last_signal_ts: Dict[str, int] = {}
         self._bad_kline: Counter = Counter()
@@ -905,6 +914,96 @@ class MidcapScreener:
             f"Seed готово: {ok}/{len(self.symbols)} M1 и {ok15}/{len(self.symbols)} 15m с достаточной историей; "
             f"пропущено оценок за нехваткой истории: {ins}"
         )
+
+    # -----------------------------------------------------------------------
+    # Догон истории, если seed не удался (без него символ слепой часами)
+    # -----------------------------------------------------------------------
+    def _history_ready(self, sym: str, now_ms: int) -> bool:
+        """True, если закрытых баров хватает для оценки символа."""
+        dq = self.klines_cache.get(sym) or ()
+        dq15 = self.klines_cache_15m.get(sym) or ()
+        n1 = sum(1 for r in dq if r[0] + 60_000 <= now_ms)
+        n15 = sum(1 for r in dq15 if r[0] + 900_000 <= now_ms)
+        return (
+            n1 >= min_history_1m(self.natr_period, self.uhlo_length)
+            and n15 >= min_history_15m(self.uhlo_length_15m)
+        )
+
+    def _merge_history(self, sym: str, rows: list, rows15: list) -> None:
+        """Слить историю из REST с уже накопленной из WS (WS-бары свежее)."""
+        def merge(existing, incoming):
+            by_ts: Dict[int, list] = {}
+            for r in existing or ():
+                by_ts[int(r[0])] = list(r)
+            for r in incoming or ():
+                by_ts[int(r[0])] = [int(r[0]), float(r[1]), float(r[2]),
+                                    float(r[3]), float(r[4]), float(r[5])]
+            return deque((by_ts[k] for k in sorted(by_ts)), maxlen=50)
+
+        self.klines_cache[sym] = merge(self.klines_cache.get(sym), rows)
+        self.klines_cache_15m[sym] = merge(self.klines_cache_15m.get(sym), rows15)
+
+    async def reseed_missing(self) -> int:
+        """Догнать историю для символов с неполным seed. Возвращает число добравших.
+
+        Вызывается из минутного таймера: батч за такт, экспоненциальный бэкофф
+        до RESEED_BACKOFF_MAX_SEC при неудачах, полный сброс, когда история есть
+        у всех. Ничего не делает в dry-run.
+        """
+        if self.dry_run:
+            return 0
+        now = time.time()
+        if now < self._next_reseed_ts:
+            return 0
+        now_ms = int(now * 1000)
+        missing = [s for s in self.symbols if not self._history_ready(s, now_ms)]
+        if not missing:
+            self._reseed_fail_sweeps = 0
+            self._next_reseed_ts = 0.0
+            return 0
+
+        batch = missing[:RESEED_BATCH]
+        sem = asyncio.Semaphore(self.concurrency)
+        recovered = 0
+
+        async def one(sym: str) -> None:
+            nonlocal recovered
+            async with sem:
+                try:
+                    rows, rows15 = await asyncio.gather(
+                        asyncio.to_thread(fetch_klines_rest, BYBIT_REST, sym, "1", SEED_LIMIT_1M),
+                        asyncio.to_thread(fetch_klines_rest, BYBIT_REST, sym, "15", SEED_LIMIT_15M),
+                    )
+                except Exception as e:  # noqa: BLE001
+                    log(f"reseed {sym} failed: {e}")
+                    return
+                self._merge_history(sym, rows, rows15)
+                if self._history_ready(sym, int(time.time() * 1000)):
+                    recovered += 1
+
+        await asyncio.gather(*(one(s) for s in batch))
+
+        remaining = len(missing) - recovered
+        if remaining > 0:
+            self._reseed_fail_sweeps += 1
+            delay = min(
+                RESEED_BACKOFF_MAX_SEC,
+                RESEED_BACKOFF_BASE_SEC * (2 ** (self._reseed_fail_sweeps - 1)),
+            )
+            self._next_reseed_ts = time.time() + delay
+            log(f"reseed: {recovered}/{len(batch)} добрали историю, без истории осталось {remaining}, "
+                f"повтор через {delay:.0f}с")
+        else:
+            self._reseed_fail_sweeps = 0
+            self._next_reseed_ts = 0.0
+            log(f"reseed: история добрана для всех {len(batch)} символов батча")
+        try:
+            if self.journal:
+                self.journal.write("reseed", batch=len(batch), recovered=recovered,
+                                   remaining=remaining)
+        except Exception:  # noqa: BLE001
+            pass
+        return recovered
 
     # -----------------------------------------------------------------------
     # Вычисление сигнала из текущих кэшей (без сети)
@@ -1450,6 +1549,12 @@ class MidcapScreener:
                 log(f"WS stale: нет confirm=kline.1 уже {self.stale_exit_sec}с — выход код 1")
                 self._stop.set()
                 return
+            # Догон истории: seed мог упасть на DNS-сбое, а 15m-бары
+            # приходят только по WS — без догона символ слепой до ~5.5ч.
+            try:
+                await self.reseed_missing()
+            except Exception as e:  # noqa: BLE001
+                log(f"reseed error: {e}")
             # RejectedCoins — троттлинг консоли раз в 5 минут, JSONL каждую минуту уже в _snapshot
             if iteration % 5 == 0 and hasattr(self, '_last_rejected_cnt') and self._last_rejected_cnt:
                 top = self._last_rejected_cnt.most_common(3)
@@ -1797,7 +1902,7 @@ async def amain(argv=None):
         ws_url=ws_url, ws_chunk=args.ws_chunk,
     )
     await screener.run()
-    return self._exit_code
+    return screener._exit_code
 
 
 def main():
