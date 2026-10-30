@@ -16,15 +16,32 @@
   - `logs/bot.log` (heartbeat),
   - `live_100_700_timeline.csv` (пульс скринера).
 - Если процессов нет (`pgrep -f live_screener|bot.py|executor` пусто) и логи старше 5 мин —
-  прямо сказать, что боты стоят с `HH:MM Kyiv`, и предложить `sv restart midcap-bot` /
-  `sv restart midcap-screener`.
+  прямо сказать, что боты стоят с `HH:MM Kyiv`, и предложить
+  `SVDIR=/data/data/com.termux/files/usr/var/service sv restart midcap-bot` /
+  `... sv restart midcap-screener`.
 
 ## Live-процессы: runsv (Termux)
 - `bot.py`, `executor.py` и `live_screener_midcap.py` управляются через **runsv**,
   не вручную.
 - Сервисы: `midcap-bot` (бот + исполнитель) и `midcap-screener`.
-- Статус: `sv status midcap-bot midcap-screener`.
-- Рестарт: `sv restart midcap-bot` / `sv restart midcap-screener`.
+- `sv` без переменной окружения падает (`unable to change to service directory`):
+  префикс обязателен —
+  `SVDIR=/data/data/com.termux/files/usr/var/service sv status midcap-bot midcap-screener`.
+- Статус: `... sv status midcap-bot midcap-screener`.
+- Рестарт: `... sv restart midcap-bot` / `... sv restart midcap-screener`.
+- Рестарт вызывать **отдельной командой** (не в одной строке с `sleep`/проверками):
+  runsv убивает процессную группу, и хвост команды может умереть от SIGTERM.
+- Где живые логи:
+  - бот/исполнитель → `logs/bot.log` (heartbeat каждую минуту);
+  - скринер → svlogd: `/data/data/com.termux/files/usr/var/service/midcap-screener/log/main/current`
+    (`logs/screener.log` — мёртвый, последняя запись 23 августа);
+  - сигналы → `logs/screener-events.jsonl`, сделки → `logs/bot-events.jsonl`.
+
+## Тесты
+- `pytest` в системе не установлен: тесты — самодостаточные скрипты,
+  запуск `python3 tests/test_<name>.py` (код 0 = ок, иначе `FAILED: N`).
+- Импорт `executor` не должен дёргать файловое логирование: `_setup_logging()`
+  вызывается только из `__main__`, чтобы прогон тестов не дописывал `logs/bot.log`.
 
 ## Bybit-контур: DEMO (не testnet, не mainnet)
 - `config/config.yml`: `bybit.demo: true`, `bybit.testnet: false`.
