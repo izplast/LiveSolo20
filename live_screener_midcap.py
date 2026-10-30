@@ -41,6 +41,7 @@ from typing import Any, Dict, List, Tuple
 import requests
 
 # --- общая логика скринеров (watchdog, бэкофф, сид, вселенная) ---
+from tools import tradability
 from tools.screener_common import (
     CG_FETCH_RETRIES,
     SEED_LIMIT_15M,
@@ -101,6 +102,14 @@ MIDCAP_END = 2500  # увеличено с 700 до 2500 для пула ~600 м
 
 # Whitelist для свежих листингов — принудительно добавляем, даже если кэш/оборот фильтрует
 WHITELIST = {"TACUSDT": 664}  # rank 664 по CoinGecko #100-700
+
+# Токенизированные не-крипто инструменты Bybit. Требуют отдельного соглашения
+# (retCode 110126) или вообще недоступны как обычный перп, поэтому в пул
+# midcap-скринера не входят: symbolType="stock" — акции, "ETF" — ETF-токены
+# (SPY/QQQ/ARKK/BITO/INTW), "commodity" — сырьё, "forex" — валюты.
+EXCLUDED_SYMBOL_TYPES = frozenset({"stock", "ETF", "commodity", "forex"})
+# Как часто перепроверять метаданные Bybit (status/symbolType) для пула.
+TRADABILITY_REFRESH_SEC = 1800.0
 
 DEFAULT_INTERVAL_SEC = 60
 DEFAULT_DURATION_SEC = 10 * 3600  # 10 часов
@@ -394,9 +403,13 @@ def build_midcap_universe(rank_start: int = MIDCAP_START, rank_end: int = MIDCAP
     if not ranked:
         raise RuntimeError("не удалось построить вселенную и нет кэша для fallback")
     cg_slice = ranked[rank_start - 1: rank_end]
-    log(f"CoinGecko: всего {len(ranked)}, срез #{rank_start}-#{rank_end}: {len(cg_slice)} "
-        f"({cg_slice[0]['symbol'].upper()}#{cg_slice[0].get('market_cap_rank')} -> "
-        f"{cg_slice[-1]['symbol'].upper()}#{cg_slice[-1].get('market_cap_rank')})")
+    if cg_slice:
+        log(f"CoinGecko: всего {len(ranked)}, срез #{rank_start}-#{rank_end}: {len(cg_slice)} "
+            f"({cg_slice[0]['symbol'].upper()}#{cg_slice[0].get('market_cap_rank')} -> "
+            f"{cg_slice[-1]['symbol'].upper()}#{cg_slice[-1].get('market_cap_rank')})")
+    else:
+        log(f"CoinGecko: всего {len(ranked)}, срез #{rank_start}-#{rank_end} пуст — "
+            f"список короче rank_start")
 
     # Минимальный ранг market_cap по symbol на ВСЕМ топ-rank_end (а не только в срезе),
     # чтобы дубликаты symbol разрешались в пользу монеты с наибольшей капитализацией
@@ -425,14 +438,20 @@ def build_midcap_universe(rank_start: int = MIDCAP_START, rank_end: int = MIDCAP
 
     log(f"Загрузка Bybit instruments {BYBIT_REST}...")
     bybit_instr = fetch_bybit_instruments()
-    stock_symbols = sorted(s for s, v in bybit_instr.items() if v.get("symbolType") == "stock")
+    excluded_by_type: Dict[str, List[str]] = {}
+    for sym, meta in bybit_instr.items():
+        st = meta.get("symbolType") or ""
+        if st in EXCLUDED_SYMBOL_TYPES:
+            excluded_by_type.setdefault(st, []).append(sym)
     tradable = {
         s: v for s, v in bybit_instr.items()
-        if v.get("status") == "Trading" and v.get("symbolType") != "stock"
+        if v.get("status") == "Trading"
+        and (v.get("symbolType") or "") not in EXCLUDED_SYMBOL_TYPES
     }
-    log(f"Bybit USDT Perp Trading: {len(tradable)} "
-        f"(исключено токенизированных акций symbolType=stock: {len(stock_symbols)} — "
-        f"{', '.join(stock_symbols[:12])}{'...' if len(stock_symbols) > 12 else ''})")
+    excluded_total = sum(len(v) for v in excluded_by_type.values())
+    excluded_detail = ", ".join(f"{k}={len(v)}" for k, v in sorted(excluded_by_type.items()))
+    log(f"Bybit USDT Perp Trading: {len(tradable)} (исключено не-крипто инструментов: "
+        f"{excluded_total}" + (f" — {excluded_detail}" if excluded_detail else "") + ")")
 
     # Отчёт по префиксным типам: база, CoinGecko id, rank — без «не получено».
     prefix_rows = build_prefix_report(ranked, tradable)
@@ -794,6 +813,8 @@ class MidcapScreener:
         self.stale_exit_sec = stale_exit_sec
         self._reconnect_attempts: int = 0  # подряд неудачных попыток WS реконнекта
         self._reseed_fail_sweeps: int = 0  # подряд неудачных проходов догона истории
+        self._blocked: Dict[str, str] = {}  # symbol -> причина (делистинг/соглашение)
+        self._last_tradability_check: float = 0.0  # когда перепроверяли метаданные Bybit
         self._next_reseed_ts: float = 0.0  # раньше этого времени догон не повторяем
         self._insufficient_history: Counter = Counter()  # оценки, пропущенные за нехваткой истории
         self.last_signal_ts: Dict[str, int] = {}
@@ -916,6 +937,68 @@ class MidcapScreener:
         )
 
     # -----------------------------------------------------------------------
+    # Торгуемость: делистинг/соглашение (метаданные Bybit + denylist биржи)
+    # -----------------------------------------------------------------------
+    def _drop_symbols(self, drop: Dict[str, str], source: str) -> int:
+        """Убрать символы из пула (WS-подписки не трогаем — лишние топики безвредны)."""
+        removed = [s for s in self.symbols if s in drop]
+        if not removed:
+            return 0
+        self.symbols = [s for s in self.symbols if s not in drop]
+        for sym in removed:
+            self.klines_cache.pop(sym, None)
+            self.klines_cache_15m.pop(sym, None)
+        tail = "..." if len(removed) > 10 else ""
+        log(f"{source}: убрано из пула {len(removed)} — "
+            + ", ".join(f"{s} ({drop[s]})" for s in removed[:10]) + tail)
+        try:
+            if self.journal:
+                self.journal.write("pool_prune", source=source, count=len(removed),
+                                   removed=removed[:200], reasons=drop)
+        except Exception:  # noqa: BLE001
+            pass
+        return len(removed)
+
+    def _refresh_denylist(self) -> int:
+        """Символы, по которым биржа уже отказала (30228/110126), — каждый такт."""
+        blocked = {s: str(v.get("reason") or "untradable")
+                   for s, v in tradability.load().items()}
+        self._blocked = blocked
+        if not blocked:
+            return 0
+        pool = set(self.symbols)
+        return self._drop_symbols(
+            {s: f"denylist:{r}" for s, r in blocked.items() if s in pool}, "denylist")
+
+    async def refresh_tradability(self) -> int:
+        """Перепроверить status/symbolType пула (не чаще TRADABILITY_REFRESH_SEC)."""
+        self._refresh_denylist()
+        if self.dry_run or not self.symbols:
+            return 0
+        now = time.time()
+        if now - self._last_tradability_check < TRADABILITY_REFRESH_SEC:
+            return 0
+        self._last_tradability_check = now
+        try:
+            instr = await asyncio.to_thread(fetch_bybit_instruments, BYBIT_REST)
+        except Exception as e:  # noqa: BLE001
+            log(f"tradability: метаданные Bybit недоступны ({e}) — повторю позже")
+            self._last_tradability_check = now - TRADABILITY_REFRESH_SEC * 0.9
+            return 0
+        if not instr:
+            return 0
+        drop: Dict[str, str] = {}
+        for sym in self.symbols:
+            meta = instr.get(sym) or {}
+            status = meta.get("status")
+            sym_type = meta.get("symbolType") or ""
+            if status and status != "Trading":
+                drop[sym] = f"status={status}"
+            elif sym_type in EXCLUDED_SYMBOL_TYPES:
+                drop[sym] = f"symbolType={sym_type}"
+        return self._drop_symbols(drop, "tradability")
+
+    # -----------------------------------------------------------------------
     # Догон истории, если seed не удался (без него символ слепой часами)
     # -----------------------------------------------------------------------
     def _history_ready(self, sym: str, now_ms: int) -> bool:
@@ -1010,6 +1093,8 @@ class MidcapScreener:
     # -----------------------------------------------------------------------
     def _evaluate_symbol(self, sym: str) -> Tuple[Signal | None, Tuple[str,int,float] | None, bool, str | None]:
         """Чистая функция без побочных эффектов: возвращает reject_reason для RejectedCoins."""
+        if sym in self._blocked:
+            return (None, None, False, "untradable")
         dq = self.klines_cache.get(sym)
         dq15 = self.klines_cache_15m.get(sym)
         if not dq or not dq15:
@@ -1555,6 +1640,11 @@ class MidcapScreener:
                 await self.reseed_missing()
             except Exception as e:  # noqa: BLE001
                 log(f"reseed error: {e}")
+            # Делистинг/соглашение: denylist каждый такт, метаданные Bybit — раз в 30 мин.
+            try:
+                await self.refresh_tradability()
+            except Exception as e:  # noqa: BLE001
+                log(f"tradability error: {e}")
             # RejectedCoins — троттлинг консоли раз в 5 минут, JSONL каждую минуту уже в _snapshot
             if iteration % 5 == 0 and hasattr(self, '_last_rejected_cnt') and self._last_rejected_cnt:
                 top = self._last_rejected_cnt.most_common(3)

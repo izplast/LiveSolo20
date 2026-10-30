@@ -150,9 +150,48 @@ _REF = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 if _REF not in sys.path:
     sys.path.insert(0, _REF)
 
-# Логирование настраиваем ДО импорта reference/backtest: иначе screener.py
-# успеет привязать root-логирование к logs/screener.log, и наш bot.log не
-# подключится (basicConfig игнорируется, если у root уже есть обработчики).
+_ROOT = os.path.dirname(os.path.abspath(__file__))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from tools import tradability  # noqa: E402
+
+# Отказы биржи, которые означают «символ больше не торгуется для нас».
+_TRADABILITY_RETCODES = {
+    "30228": "delisting",           # No new positions during delisting
+    "110126": "agreement_required",  # You must sign the required agreement
+}
+
+# retCode берём только из привязки к ключу: «Bybit retCode 110126: ...»,
+# {'retCode': 30228, ...}, "retcode=110126". Поиск голой подстроки нельзя —
+# цифры из orderId/qty/цены дали бы ложную блокировку символа на 7 дней.
+_TRADABILITY_RETCODE_RE = re.compile(r"""retcode["']?\s*[:=]?\s*["']?(\d+)""",
+                                     re.IGNORECASE)
+
+
+def denylist_if_untradable(symbol: str, exc: BaseException | str) -> str | None:
+    """Записать символ в data/untradable.json, если биржа отказала по 30228/110126.
+
+    Метаданные instruments-info такие ограничения не показывают (у делистингуемой
+    монеты status=Trading), поэтому единственный источник — отказ на ордере.
+    Возвращает причину, если записали.
+    """
+    if not symbol:
+        return None
+    for code in _TRADABILITY_RETCODE_RE.findall(str(exc)):
+        reason = _TRADABILITY_RETCODES.get(code)
+        if reason is None:
+            continue
+        tradability.add(symbol, reason, retcode=code)
+        _logger.warning("tradability: %s помечен как %s (retCode %s) — "
+                        "скринер перестанет по нему сигналить", symbol, reason, code)
+        return reason
+    return None
+
+# Логирование настраиваем только при запуске как скрипта (см. __main__):
+# импорт executor из тестов/утилит не должен дописывать живой logs/bot.log.
+# Внутри процесса setup идёт до торговли, поэтому обработчики успевают встать
+# раньше первой сделки; в тестах сообщения уходят в root/stderr.
 _logger = logging.getLogger("executor")
 
 
@@ -173,8 +212,6 @@ def _setup_logging() -> None:
     _logger.addHandler(sh)
     _logger.propagate = False
 
-
-_setup_logging()
 
 from pricing import quantize_price, quantize_qty  # noqa: E402
 import bot as rbot  # noqa: E402
@@ -1405,6 +1442,8 @@ class DcaBot:
         self._open_cycle(sig, recv_ts)
 
     def _reject(self, sig_id: str, reason: str, symbol: str = "", **extra: Any) -> None:
+        if symbol and extra.get("error"):
+            denylist_if_untradable(symbol, str(extra["error"]))
         self._mark_processed(sig_id)
         self.journal.write("signal_rejected", signal_id=sig_id, symbol=symbol,
                            reason=reason, **extra)
@@ -1592,6 +1631,7 @@ class DcaBot:
             if self._adopt_exchange_position(c, entry_link, None, now):
                 return
             logger.error("вход %s не исполнен: %s", symbol, e)
+            denylist_if_untradable(symbol, e)
             self.journal.write("signal_rejected", signal_id=sig_id,
                                symbol=symbol, reason="error", error=str(e))
             self.cycles.pop(sig_id, None)
@@ -3295,4 +3335,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    _setup_logging()
     sys.exit(main())
