@@ -123,6 +123,14 @@ def test_candidates_new() -> None:
             last_signal_ms=0, now_ms=ts[12], cooldown_ms=0)
         check("cand: fresh window", [g[0] for g in got] == [10, 11, 12],
               f"got={[g[0] for g in got]}")
+
+        # Рестарт после простоя: last_seen древний, но окно 180с всё равно
+        # отсекает всё старше now-180с (иначе — пачка старых сигналов).
+        got = scr.candidates_new(
+            s1, None, cfg={}, last_seen_ms=ts[0],
+            last_signal_ms=0, now_ms=ts[12], cooldown_ms=0)
+        check("cand: replay cap", [g[0] for g in got] == [10, 11, 12],
+              f"got={[g[0] for g in got]}")
     finally:
         scr.signal_candidates = orig
 
@@ -187,10 +195,49 @@ def test_tick_emits_once() -> None:
         scr.fetch_bars, scr.signal_candidates = orig_fetch, orig_cand
 
 
+def test_tick_batch_cooldown() -> None:
+    """Пачка кандидатов в одном такте не должна обходить cooldown."""
+    import time
+    now = int(time.time() * 1000)
+    n1, n5 = 250, 100
+    last1 = (now // BAR_MS["1m"]) * BAR_MS["1m"] - BAR_MS["1m"]
+    base1 = last1 - (n1 - 1) * BAR_MS["1m"]
+    last5 = (now // BAR_MS["5m"]) * BAR_MS["5m"] - BAR_MS["5m"]
+    base5 = last5 - (n5 - 1) * BAR_MS["5m"]
+    b1 = bars(n1, BAR_MS["1m"], base1)
+    b5 = bars(n5, BAR_MS["5m"], base5)
+    sym = "AAAUSDT"
+
+    def fake_fetch(s, interval, limit):
+        return b1 if interval == "1" else b5
+
+    def fake_candidates(ser1, ser5, cfg):
+        idx = np.array([len(ser1) - 3, len(ser1) - 2, len(ser1) - 1])
+        return idx, np.array([1, 1, 1]), np.array([1.2, 1.2, 1.2]), np.array([1, 1, 1])
+
+    orig_fetch, orig_cand = scr.fetch_bars, scr.signal_candidates
+    scr.fetch_bars, scr.signal_candidates = fake_fetch, fake_candidates
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            journal = scr.Journal(Path(tmp) / "events.jsonl")
+            state_path = Path(tmp) / "state.json"
+            state = scr.load_state(state_path)
+            _got, n_sig = scr.tick(
+                state, [sym], {sym: 101}, scr.load_cfg(scr.DEFAULT_CONFIG),
+                journal, workers=1, quiet=True,
+                signal_kind="signal_dry_run", state_path=state_path)
+            check("tick: batch cooldown keeps 1", n_sig == 1, f"got={n_sig}")
+            recs = (Path(tmp) / "events.jsonl").read_text().splitlines()
+            check("tick: batch journal 1 line", len(recs) == 1, f"got={len(recs)}")
+    finally:
+        scr.fetch_bars, scr.signal_candidates = orig_fetch, orig_cand
+
+
 def main() -> int:
     test_htf_alignment()
     test_candidates_new()
     test_tick_emits_once()
+    test_tick_batch_cooldown()
     if FAILS:
         print(f"FAILED: {FAILS}")
         return 1

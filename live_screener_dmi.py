@@ -228,7 +228,9 @@ def candidates_new(ser1: TFSeries, ser5: TFSeries, cfg: dict, *,
     out: list[tuple[int, int, float]] = []
     if idx.size == 0:
         return out
-    fresh_from = last_seen_ms if last_seen_ms > 0 else now_ms - FRESH_SEC * 1000
+    # Окно свежести действует всегда: после долгого простоя/рестарта state
+    # может отставать на часы, и без cap мы бы выплюнули пачку старых баров.
+    fresh_from = max(last_seen_ms, now_ms - FRESH_SEC * 1000)
     for i, side, atr in zip(idx, sides_arr, atr_arr):
         i = int(i)
         ts = int(ser1.ts[i])
@@ -299,6 +301,11 @@ def tick(state: dict, symbols: list[str], rank_map: dict[str, int], cfg: dict,
         )
         state["last_seen"][sym] = int(ser1.ts[-1])
         for i, side, atr in cand:
+            ts_ms = int(ser1.ts[i])
+            # cooldown внутри пачки: candidates_new фильтрует по состоянию на
+            # входе в такт, а здесь учитываем сигналы, отправленные этим же тактом
+            if cooldown_ms > 0 and ts_ms - int(state["last_signal_ts"].get(sym, 0)) < cooldown_ms:
+                continue
             payload = _payload(sym, int(rank_map.get(sym, 0)), ser1, ser5,
                                i, side, atr, dmi_period)
             journal.write(signal_kind, signal=payload, screener=SOURCE)
