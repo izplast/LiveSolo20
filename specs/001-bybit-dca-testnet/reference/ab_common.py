@@ -43,7 +43,7 @@ BOT_TUNABLE = {
     "entry_usdt", "dca_step_pct", "max_docups", "tp_pct", "max_hold_minutes",
     "stop_pct", "multiplier", "tp_escalation", "step_atr_mult",
     "step_min_pct", "step_max_pct", "sl_atr_mult", "sl_min_pct",
-    "sl_max_pct", "max_cycle_loss_usdt",
+    "sl_max_pct", "sl_after_dca_pct", "max_cycle_loss_usdt",
 }
 # Поля Config, влияющие на бэктест-скринер (reference/screener.py).
 SCREENER_TUNABLE = {

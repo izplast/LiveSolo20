@@ -452,6 +452,52 @@ b13c._update_cycles([T7 + 60_000, 100.0, 100.05, 95.5, 98.0, 1.0], T7 + 60_000)
 ok("лимит работает и при выключенном ценовом стопе",
    st_c.exit_reason == "hard_loss_limit", st_c.exit_reason)
 
+# ── 13d. Подтяжка стопа после докупки (sl_after_dca_pct) ────────────────────
+
+print("\nстоп после докупки")
+d_params = bt.DcaParams(entry_usdt=50, max_docups=1, dca_step_pct=1.2,
+                        stop_pct=3.0)
+b13d = bt.Backtest(sc.Config(), d_params, "BTCUSDT", INST)
+T8 = 8 * 10 ** 12
+b13d._open_cycle("Buy", T8, 100.0)
+c8 = b13d.open[0]
+stop_at_entry = c8.stop_level
+b13d._update_cycles([T8 + 60_000, 100.0, 100.05, 98.2, 98.4, 1.0], T8 + 60_000)
+ok("докупка заполнилась", c8.docups == 1, c8.docups)
+ok("без sl_after_dca_pct стоп от фактической средней на 3%",
+   abs(c8.stop_level - c8.avg_entry * 0.97) < 1e-9,
+   (c8.stop_level, c8.avg_entry * 0.97))
+
+d_params2 = bt.DcaParams(entry_usdt=50, max_docups=1, dca_step_pct=1.2,
+                         stop_pct=3.0, sl_after_dca_pct=1.5)
+b13e = bt.Backtest(sc.Config(), d_params2, "BTCUSDT", INST)
+T9 = 9 * 10 ** 12
+b13e._open_cycle("Buy", T9, 100.0)
+c9 = b13e.open[0]
+stop_before = c9.stop_level
+b13e._update_cycles([T9 + 60_000, 100.0, 100.05, 98.2, 98.4, 1.0], T9 + 60_000)
+ok("с sl_after_dca_pct=1.5 стоп ограничен 1.5% от средней",
+   abs(c9.stop_level - c9.avg_entry * 0.985) < 1e-9,
+   (c9.stop_level, c9.avg_entry * 0.985))
+ok("стоп подтянулся ближе к цене",
+   stop_before < c9.stop_level < c9.avg_entry,
+   (stop_before, c9.stop_level))
+b13e._update_cycles([T9 + 120_000, 98.4, 98.4, 97.0, 97.2, 1.0], T9 + 120_000)
+ok("подтянутый стоп срабатывает раньше прежнего",
+   c9.exit_reason == "stop", c9.exit_reason)
+
+# слишком узкий лимит дал бы стоп выше цены докупки — подтяжка отклоняется
+d_params3 = bt.DcaParams(entry_usdt=50, max_docups=1, dca_step_pct=1.2,
+                         stop_pct=3.0, sl_after_dca_pct=0.2)
+b13f = bt.Backtest(sc.Config(), d_params3, "BTCUSDT", INST)
+T10 = 10 * 10 ** 12
+b13f._open_cycle("Buy", T10, 100.0)
+c10 = b13f.open[0]
+b13f._update_cycles([T10 + 60_000, 100.0, 100.05, 98.2, 98.4, 1.0], T10 + 60_000)
+ok("0.2% ужесточение отклонено (стоп был бы выше цены филла)",
+   c10.docups == 1 and c10.stop_level < c10.avg_entry * 0.985,
+   (c10.stop_level, c10.avg_entry))
+
 # ── 14. Подавление повтора и лимит циклов (FR-015) ───────────────────────────
 
 print("\nподавление повтора и лимит циклов")

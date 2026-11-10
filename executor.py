@@ -1837,10 +1837,58 @@ class DcaBot:
             if qty < c["min_qty"]:
                 qty = c["min_qty"]
             self._place_dca(c, next_level, qty)
-        # Стоп выставлен один раз на входе от worst-case средней всей
-        # лестницы; докупки его не двигают.
-        if sync_stop:
+        # Стоп выставлен на входе от worst-case средней всей лестницы.
+        # Если сработала докупка и включён sl_after_dca_pct, стоп
+        # подтягивается к фактической средней (только ужесточение).
+        tightened = self._tighten_stop_after_dca(c)
+        if sync_stop or tightened:
             self._sync_exchange_stop(c)
+
+    def _tighten_stop_after_dca(self, c: dict) -> bool:
+        """Подтянуть стоп после докупки к фактической средней входа.
+
+        Правило включается только на уровнях >= 1 (первая докупка уже
+        заполнена) и только при ``dca.sl_after_dca_pct > 0``. Новый уровень =
+        avg_entry ± pct. Применяется лишь если он ближе к цене, чем текущий
+        (для Buy выше, для Sell ниже), и гарантированно остаётся по
+        безопасную сторону от последнего филла — иначе стоп сработал бы
+        мгновенно на текущей цене.
+        """
+        pct = _f(getattr(self.p, "sl_after_dca_pct", 0.0))
+        if pct <= 0 or int(c.get("docups") or 0) < 1:
+            return False
+        avg = _f(c.get("avg_entry"))
+        if avg <= 0:
+            return False
+        side = c.get("side", "Buy")
+        new = avg * (1 - pct / 100) if side == "Buy" else avg * (1 + pct / 100)
+        tick = _f(c.get("tick_size"))
+        if tick > 0:
+            new = quantize_price(new, tick)
+        if new <= 0:
+            return False
+        cur = _f(c.get("stop_level"))
+        if cur > 0:
+            if side == "Buy" and new <= cur:
+                return False
+            if side == "Sell" and new >= cur:
+                return False
+        last = _f(c.get("last_fill_price")) or avg
+        if side == "Buy" and new >= last:
+            return False
+        if side == "Sell" and new <= last:
+            return False
+        c["stop_level"] = new
+        c["stop_avg_entry"] = avg
+        self.journal.write("stop_tightened_after_dca",
+                           cycle_id=c.get("cycle_id"), symbol=c.get("symbol"),
+                           side=side, docups=int(c.get("docups") or 0),
+                           old_stop_level=cur or None, stop_level=new,
+                           avg_price=round(avg, 8), stop_pct=pct)
+        logger.info("стоп %s подтянут после докупки #%d: %.8g → %.8g "
+                    "(%.2f%% от средней)", c.get("symbol"),
+                    int(c.get("docups") or 0), cur, new, pct)
+        return True
 
     def _apply_exchange_close(self, c: dict, actual: dict,
                               *, now: int | None = None) -> bool:

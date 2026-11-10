@@ -31,6 +31,7 @@ EVENT_FILES = [
 ]
 HEARTBEAT_LOGS = ["logs/bot.log"]
 TIMELINE = "live_100_700_timeline.csv"
+MAX_SHOWN_CLOSES = 40  # сколько закрытий печатать; сумма считается по всем
 
 
 def fmt(ts_ms, tz=KYIV):
@@ -71,6 +72,7 @@ def main():
     print(f"\n--- События за {args.hours:g} ч ---")
     total_pnl = 0.0
     n_closed = 0
+    all_closes: list[dict] = []
     for path in EVENT_FILES:
         if not os.path.exists(path):
             print(f"{path}: нет файла")
@@ -105,15 +107,21 @@ def main():
             print(f"{path}: ошибка чтения: {ex}")
             continue
         print(f"{path}: {n_hour} событий за период | {dict(kinds) if kinds else '-'}")
-        for c in closes[-10:]:
-            pnl = c.get("pnl", 0)
+        # Сумма всегда по ВСЕМ закрытиям периода; печатаем окно, чтобы
+        # длинный --hours не заливал вывод (раньше срез [-10:] резал и сумму).
+        for c in closes:
             try:
-                total_pnl += float(pnl)
+                total_pnl += float(c.get("pnl", 0) or 0)
             except Exception:
                 pass
             n_closed += 1
+            all_closes.append(c)
+        shown = closes[-MAX_SHOWN_CLOSES:]
+        if len(closes) > len(shown):
+            print(f"    … показаны последние {len(shown)} из {len(closes)} закрытий")
+        for c in shown:
             print(f"    {fmt(c.get('ts', 0))} {c.get('symbol')} "
-                  f"{c.get('exit_reason')} pnl={pnl}")
+                  f"{c.get('exit_reason')} pnl={c.get('pnl', 0)}")
 
     # --- сигналы скринера отдельно (signal_*) ---
     print("\n--- Сигналы скринера за период ---")
@@ -147,6 +155,24 @@ def main():
             print(f"\nTimeline: ошибка {ex}")
 
     if n_closed:
+        by_reason: Counter = Counter()
+        by_reason_pnl: Counter = Counter()
+        wins = 0
+        for c in all_closes:
+            rsn = str(c.get("exit_reason") or "?")
+            by_reason[rsn] += 1
+            try:
+                pnl = float(c.get("pnl", 0) or 0)
+            except Exception:
+                pnl = 0.0
+            by_reason_pnl[rsn] += pnl
+            if pnl > 0:
+                wins += 1
+        parts = ", ".join(f"{r} {n} ({by_reason_pnl[r]:+.2f})"
+                          for r, n in by_reason.most_common())
+        print(f"\nПо выходам: {parts}")
+        print(f"Win rate: {100.0 * wins / n_closed:.1f}% "
+              f"({wins}/{n_closed})")
         print(f"\nИтог: закрыто циклов {n_closed}, суммарный PnL {total_pnl:+.4f}")
     else:
         print("\nИтог: закрытых сделок за период — 0")

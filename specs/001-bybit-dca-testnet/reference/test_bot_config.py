@@ -76,7 +76,7 @@ ok("конфиг существует в зеркале", os.path.exists(REPO_CO
 _dca = bc.read_dca_section(REPO_CONFIG)
 ok("секция dca разобрана", isinstance(_dca, dict) and len(_dca) > 5, _dca)
 ok("числовые значения — числа (не строки)",
-   _dca.get("entry_usdt") == 20 and _dca.get("steps") == 2
+   _dca.get("entry_usdt") == 20 and _dca.get("steps") == 1
    and _dca.get("max_hold_hours") == 1.5, _dca)
 ok("tp_escalation из конфига — список чисел",
    _dca.get("tp_escalation") == [1.2, 1.5, 2.0], _dca.get("tp_escalation"))
@@ -107,13 +107,21 @@ p = bc.dca_params_from_config(_dca)
 ok("конфиг бота → валидный DcaParams", p.validate() is None)
 ok("entry_usdt → entry_usdt", p.entry_usdt == 20)
 ok("step_pct → dca_step_pct", p.dca_step_pct == 1.2)
-ok("steps → max_docups", p.max_docups == 2)
+ok("steps → max_docups", p.max_docups == 1)
 ok("multiplier → multiplier", p.multiplier == 2.0)
 ok("take_profit_pct → tp_pct", p.tp_pct == 1.2)
 ok("tp_escalation → кортеж", p.tp_escalation == (1.2, 1.5, 2.0))
 ok("hard_sl_pct → stop_pct", p.stop_pct == _dca.get("hard_sl_pct"),
    (p.stop_pct, _dca.get("hard_sl_pct")))
 ok("max_hold_hours → max_hold_minutes (×60)", p.max_hold_minutes == 90)
+# Значение — калибровочный параметр конфига (менялся: 1.5 → 1.0 по бэктесту
+# 03.11), поэтому тест проверяет маппинг «ключ конфига → поле DcaParams» и
+# допустимый диапазон, а не конкретное число. Иначе любая рекалибровка снова
+# роняет регрессию на ровном месте.
+ok("sl_after_dca_pct → sl_after_dca_pct",
+   p.sl_after_dca_pct == _dca.get("sl_after_dca_pct")
+   and 0.0 <= p.sl_after_dca_pct < 50.0,
+   (p.sl_after_dca_pct, _dca.get("sl_after_dca_pct")))
 ok("leverage → leverage", p.leverage == 4)
 
 print("\ndca_params_from_config: дефолты и валидация")

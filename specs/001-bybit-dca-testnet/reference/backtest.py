@@ -143,6 +143,13 @@ class DcaParams:
     sl_atr_mult: float = 0.0
     sl_min_pct: float = 0.0
     sl_max_pct: float = 0.0
+    # Подтяжка стопа после первой докупки, %: как только уровень лестницы
+    # заполнен, стоп пересчитывается от фактической средней (а не от
+    # worst-case средней всей лестницы) и становится не дальше этого процента.
+    # 0 — выключено (стоп на входе от worst-case средней, докупки его не
+    # двигают). Смысл: после DCA номинал уже 60 USDT, и старый стоп в
+    # 2.5% отдаёт −1.5 вместо −0.6.
+    sl_after_dca_pct: float = 0.0
     # Жёсткий лимит убытка цикла в USDT (независимо от ценового стопа):
     # при unrealized-убытке >= значения цикл закрывается рыночно с причиной
     # hard_loss_limit. 0 — выключен. Цена срабатывания = цена, при которой
@@ -190,6 +197,8 @@ class DcaParams:
             problems.append("sl_atr_mult >= 0")
         if self.sl_atr_mult and not (0 < self.sl_min_pct <= self.sl_max_pct):
             problems.append("стоп: 0 < sl_min_pct <= sl_max_pct при адаптиве")
+        if not 0 <= self.sl_after_dca_pct < 50:
+            problems.append("sl_after_dca_pct в [0, 50)")
         if not self.max_cycle_loss_usdt >= 0:
             problems.append("max_cycle_loss_usdt >= 0")
         if not self.max_notional_usdt >= 0:
@@ -607,6 +616,17 @@ class Backtest:
         cyc.tp_level = tp_price(cyc.avg_entry, side,
                                 take_profit_pct_at(p, cyc.docups), cyc.tick_size)
         stop_pct = effective_stop_pct(p, cyc.natr)
+        # После заполнения докупки стоп считается от фактической средней и
+        # ограничивается sl_after_dca_pct — но только если остаётся по
+        # безопасную сторону от цены последнего филла (иначе он сработал бы
+        # мгновенно; живой бот такую подтяжку отклоняет).
+        if stop_pct and cyc.docups >= 1 and p.sl_after_dca_pct > 0:
+            capped = min(stop_pct, p.sl_after_dca_pct)
+            cand = cyc.avg_entry * (
+                1 - capped / 100 if side == "Buy" else 1 + capped / 100)
+            if (side == "Buy" and cand < price) \
+                    or (side == "Sell" and cand > price):
+                stop_pct = capped
         if stop_pct:
             cyc.stop_level = cyc.avg_entry * (
                 1 - stop_pct / 100 if side == "Buy" else 1 + stop_pct / 100)
@@ -981,6 +1001,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-hold-minutes", type=int, default=240)
     ap.add_argument("--stop-pct", type=float, default=0.0,
                     help="ценовой стоп в процентах (0 = выключен)")
+    ap.add_argument("--sl-after-dca-pct", type=float, default=0.0,
+                    help="стоп от фактической средней после докупки, %% "
+                         "(0 = выключен: стоп от worst-case средней)")
     ap.add_argument("--leverage", type=float, default=3.0)
     ap.add_argument("--max-notional-usdt", type=float, default=0.0,
                     help="лимит суммарного номинала лестницы на символ (0 = выключен)")
@@ -1009,6 +1032,7 @@ def main(argv: list[str] | None = None) -> int:
         entry_usdt=args.entry_usdt, dca_step_pct=args.dca_step_pct,
         max_docups=args.max_docups, tp_pct=args.tp_pct,
         max_hold_minutes=args.max_hold_minutes, stop_pct=args.stop_pct,
+        sl_after_dca_pct=args.sl_after_dca_pct,
         leverage=args.leverage, fee_rate=args.fee_rate,
         slippage_pct=args.slippage_pct, max_concurrent=args.max_concurrent,
         max_notional_usdt=args.max_notional_usdt,
