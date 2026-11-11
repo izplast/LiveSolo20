@@ -13,8 +13,10 @@
   * вход считает бот, скринер только сообщает сторону и цену бара.
 
 Данные: REST Bybit v5 ``/v5/market/kline``, только закрытые бары
-(формирующийся бар отбрасывается). Вселенная — ``data/midcap_universe.json``
-(её обновляет prod-скринер, TTL 24 ч).
+(формирующийся бар отбрасывается). Вселенная по умолчанию —
+``data/midcap_universe.json`` (её обновляет prod-скринер, TTL 24 ч).
+С ``--use-turnover-universe`` вселенная строится по 24h обороту Bybit
+и перестраивается каждые ``--universe-refresh-sec`` секунд.
 
 Дубли с prod-скринером безопасны: ``executor._handle_signal`` отклоняет
 сигнал, если по символу уже открыт цикл, а ``signal_id`` нового источника
@@ -26,6 +28,7 @@
     python3 live_screener_dmi.py --loop             # демон (по умолчанию)
     python3 live_screener_dmi.py --dry-run --once   # без записи в журнал бота
     python3 live_screener_dmi.py --status           # сводка из state.json
+    python3 live_screener_dmi.py --loop --use-turnover-universe --universe-refresh-sec 60
 """
 from __future__ import annotations
 
@@ -71,6 +74,8 @@ REFETCH_5M_SEC = 300
 # Сигнал старше этого окна не считаем новым (защита от replay после рестарта).
 FRESH_SEC = 180
 
+EXCLUDED_SYMBOL_TYPES = frozenset({"stock", "ETF", "commodity", "forex"})
+
 
 # ── сеть ────────────────────────────────────────────────────────────────────
 
@@ -106,6 +111,90 @@ def fetch_bars(sym: str, interval: str, limit: int) -> list[list]:
                     float(r[4]), float(r[5])])
     out.sort(key=lambda x: x[0])
     return out
+
+
+def fetch_bybit_tickers(base: str = API) -> dict:
+    """Все линейные USDT тикеры Bybit с 24h оборотом."""
+    out: dict = {}
+    cursor: str | None = None
+    while True:
+        params: dict = {"category": "linear", "limit": 1000}
+        if cursor:
+            params["cursor"] = cursor
+        res = _get("/v5/market/tickers", params)
+        result = res.get("result") or {}
+        for it in result.get("list", []):
+            sym = it.get("symbol")
+            if not sym:
+                continue
+            out[sym] = {
+                "turnover24h": float(it.get("turnover24h") or 0),
+                "volume24h": float(it.get("volume24h") or 0),
+                "lastPrice": float(it.get("lastPrice") or 0),
+            }
+        cursor = result.get("nextPageCursor")
+        if not cursor:
+            break
+    return out
+
+
+def fetch_bybit_instruments(base: str = API) -> dict:
+    """Инструменты Bybit: status, symbolType для LinearPerpetual USDT."""
+    out: dict = {}
+    cursor: str | None = None
+    while True:
+        params: dict = {"category": "linear", "limit": 1000}
+        if cursor:
+            params["cursor"] = cursor
+        res = _get("/v5/market/instruments-info", params)
+        result = res.get("result") or {}
+        for it in result.get("list", []):
+            sym = it.get("symbol")
+            if not sym:
+                continue
+            if it.get("contractType") != "LinearPerpetual" or it.get("quoteCoin") != "USDT":
+                continue
+            out[sym] = {
+                "status": it.get("status"),
+                "symbolType": it.get("symbolType"),
+            }
+        cursor = result.get("nextPageCursor")
+        if not cursor:
+            break
+    return out
+
+
+def build_universe_by_turnover(top_n: int = 600, min_turnover_usdt: float = 1_000_000) -> tuple[list[str], dict[str, int]]:
+    """Вселенная по 24h обороту Bybit вместо ранга CoinGecko.
+
+    Возвращает (symbols отсортированные по убыванию оборота, rank_map symbol->rank).
+    Ранг = позиция по обороту (1 = самый высокий оборот).
+    """
+    instr = fetch_bybit_instruments()
+    if not instr:
+        raise RuntimeError("не удалось получить инструменты Bybit")
+    tickers = fetch_bybit_tickers()
+    if not tickers:
+        raise RuntimeError("не удалось получить тикеры Bybit")
+
+    candidates = []
+    for sym, meta in instr.items():
+        if meta.get("status") != "Trading":
+            continue
+        if meta.get("symbolType") in EXCLUDED_SYMBOL_TYPES:
+            continue
+        tk = tickers.get(sym, {})
+        turnover = tk.get("turnover24h", 0)
+        if turnover < min_turnover_usdt:
+            continue
+        candidates.append((sym, turnover))
+
+    candidates.sort(key=lambda x: x[1], reverse=True)
+    top = candidates[:top_n]
+
+    symbols = [s for s, _ in top]
+    rank_map = {s: i + 1 for i, (s, _) in enumerate(top)}
+    return symbols, rank_map
 
 
 # ── журнал и состояние ──────────────────────────────────────────────────────
@@ -380,6 +469,13 @@ def main(argv=None) -> int:
                     help="файл состояния (для тестов — временный путь)")
     ap.add_argument("--universe-refresh-sec", type=int, default=3600,
                     help="как часто перечитывать вселенную (0 — не перечитывать)")
+    # Вселенная по обороту Bybit (вместо CoinGecko rank через data/midcap_universe.json)
+    ap.add_argument("--use-turnover-universe", action="store_true",
+                    help="выбирать вселенную по 24h обороту Bybit вместо ранга CoinGecko")
+    ap.add_argument("--top-n-turnover", type=int, default=600,
+                    help="топ-N по 24h обороту для вселенной (по умолчанию 600)")
+    ap.add_argument("--min-turnover-usdt", type=float, default=1000000,
+                    help="минимальный 24h оборот Bybit, USDT (по умолчанию 1 000 000)")
     ap.add_argument("--limit", type=int, default=0, help="ограничить вселенную")
     ap.add_argument("--workers", type=int, default=WORKERS)
     ap.add_argument("--poll-sec", type=int, default=POLL_SEC)
@@ -414,7 +510,19 @@ def main(argv=None) -> int:
     if args.cooldown_sec is not None:
         filters["cooldown_sec"] = int(args.cooldown_sec)
 
-    symbols, rank_map = load_universe(Path(args.universe))
+    if args.use_turnover_universe:
+        try:
+            symbols, rank_map = build_universe_by_turnover(args.top_n_turnover,
+                                                           args.min_turnover_usdt)
+            print(f"вселенная по обороту Bybit: {len(symbols)} символов "
+                  f"(top {args.top_n_turnover}, min_turnover {args.min_turnover_usdt:.0f} USDT)",
+                  flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"ошибка вселенной по обороту: {exc!r}, fallback к {args.universe}",
+                  file=sys.stderr, flush=True)
+            symbols, rank_map = load_universe(Path(args.universe))
+    else:
+        symbols, rank_map = load_universe(Path(args.universe))
     if args.limit:
         symbols = symbols[: args.limit]
     if not symbols:
@@ -450,7 +558,11 @@ def main(argv=None) -> int:
     while True:
         if args.universe_refresh_sec > 0 and time.time() >= next_universe:
             try:
-                fresh_syms, fresh_rank = load_universe(Path(args.universe))
+                if args.use_turnover_universe:
+                    fresh_syms, fresh_rank = build_universe_by_turnover(
+                        args.top_n_turnover, args.min_turnover_usdt)
+                else:
+                    fresh_syms, fresh_rank = load_universe(Path(args.universe))
                 if args.limit:
                     fresh_syms = fresh_syms[: args.limit]
                 if fresh_syms:

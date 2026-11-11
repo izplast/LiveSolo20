@@ -192,6 +192,64 @@ def fetch_bybit_instruments(base: str = BYBIT_REST) -> Dict[str, dict]:
     return out
 
 
+def fetch_bybit_tickers(base: str = BYBIT_REST) -> Dict[str, dict]:
+    """Все линейные USDT тикеры Bybit с 24h оборотом (и volume, lastPrice)."""
+    out: Dict[str, dict] = {}
+    cursor: str | None = None
+    while True:
+        params: Dict[str, Any] = {"category": "linear", "limit": 1000}
+        if cursor:
+            params["cursor"] = cursor
+        res = _bybit_get(base, "/v5/market/tickers", params)
+        for it in res.get("list", []):
+            sym = it.get("symbol")
+            if not sym:
+                continue
+            out[sym] = {
+                "turnover24h": float(it.get("turnover24h") or 0),
+                "volume24h": float(it.get("volume24h") or 0),
+                "lastPrice": float(it.get("lastPrice") or 0),
+            }
+        cursor = res.get("nextPageCursor") or None
+        if not cursor:
+            break
+    return out
+
+
+def build_universe_by_turnover(top_n: int = 600, min_turnover_usdt: float = 1_000_000,
+                                base: str = BYBIT_REST) -> Tuple[List[str], Dict[str, int], List[dict]]:
+    """Вселенная по 24h обороту Bybit вместо ранга CoinGecko.
+
+    Возвращает (symbols отсортированные по убыванию оборота, rank_map symbol->rank,
+    cg_slice с данными turnover24h). Ранг = позиция по обороту (1 = самый высокий оборот).
+    """
+    instr = fetch_bybit_instruments(base)
+    if not instr:
+        raise RuntimeError("не удалось получить инструменты Bybit")
+    tickers = fetch_bybit_tickers(base)
+    if not tickers:
+        raise RuntimeError("не удалось получить тикеры Bybit")
+
+    candidates = []
+    for sym, meta in instr.items():
+        if meta.get("status") != "Trading":
+            continue
+        if meta.get("symbolType") in EXCLUDED_SYMBOL_TYPES:
+            continue
+        tk = tickers.get(sym, {})
+        turnover = tk.get("turnover24h", 0)
+        if turnover < min_turnover_usdt:
+            continue
+        candidates.append((sym, turnover))
+
+    candidates.sort(key=lambda x: x[1], reverse=True)
+    top = candidates[:top_n]
+
+    symbols = [s for s, _ in top]
+    rank_map = {s: i + 1 for i, (s, _) in enumerate(top)}
+    return symbols, rank_map, [{"symbol": s, "turnover24h": t} for s, t in top]
+
+
 def fetch_klines_rest(base: str, symbol: str, interval: str, limit: int = 30) -> List[List[Any]]:
     """Закрытые свечи Bybit REST, от старых к новым. Отбрасываем незакрытую."""
     res = _bybit_get(base, "/v5/market/kline",
@@ -791,6 +849,11 @@ class MidcapScreener:
                  factor_enforce: bool = False,
                  cooldown_sec: int = 300,
                  stale_exit_sec: int = STALE_EXIT_SEC,
+                 # Вселенная по обороту Bybit (вместо CoinGecko rank)
+                 use_turnover_universe: bool = False,
+                 top_n_turnover: int = 600,
+                 min_turnover_usdt: float = 1_000_000,
+                 universe_refresh_sec: int = 60,
                   ws_url: str | None = None, ws_chunk: int = WS_CHUNK_SIZE):
         self.rank_start = rank_start
         self.rank_end = rank_end
@@ -811,11 +874,17 @@ class MidcapScreener:
         self.factor_enforce = factor_enforce
         self.cooldown_sec = cooldown_sec
         self.stale_exit_sec = stale_exit_sec
+        # Вселенная по обороту
+        self.use_turnover_universe = use_turnover_universe
+        self.top_n_turnover = top_n_turnover
+        self.min_turnover_usdt = min_turnover_usdt
+        self.universe_refresh_sec = universe_refresh_sec
         self._reconnect_attempts: int = 0  # подряд неудачных попыток WS реконнекта
         self._reseed_fail_sweeps: int = 0  # подряд неудачных проходов догона истории
         self._blocked: Dict[str, str] = {}  # symbol -> причина (делистинг/соглашение)
         self._last_tradability_check: float = 0.0  # когда перепроверяли метаданные Bybit
         self._next_reseed_ts: float = 0.0  # раньше этого времени догон не повторяем
+        self._last_universe_refresh: float = 0.0  # когда последний раз перестраивали вселенную по обороту
         self._insufficient_history: Counter = Counter()  # оценки, пропущенные за нехваткой истории
         self.last_signal_ts: Dict[str, int] = {}
         self._bad_kline: Counter = Counter()
@@ -851,6 +920,27 @@ class MidcapScreener:
             self.symbols = [f"TEST{i}USDT" for i in range(20)]
             self.rank_map = {s: 50 + i for i, s in enumerate(self.symbols)}
             return
+        if self.use_turnover_universe:
+            try:
+                symbols, rank_map, _ = await asyncio.to_thread(
+                    build_universe_by_turnover, self.top_n_turnover, self.min_turnover_usdt)
+                if not symbols:
+                    raise RuntimeError("пустая вселенная")
+                self.symbols = symbols
+                self.rank_map = rank_map
+                self._last_universe_refresh = time.time()
+                log(f"Вселенная по обороту Bybit: {len(symbols)} символов "
+                    f"(top {self.top_n_turnover}, min_turnover {self.min_turnover_usdt:.0f} USDT)")
+                return
+            except Exception as e:
+                log(f"Ошибка построения вселенной по обороту: {e}, fallback к кэшу")
+                cache = Path("data/midcap_universe.json")
+                if cache.exists():
+                    j = json.loads(cache.read_text(encoding="utf-8"))
+                    self.symbols = j.get("symbols", [])
+                    self.rank_map = {k: int(v) for k, v in j.get("rank_map", {}).items()}
+                    log(f"Fallback кэш: {len(self.symbols)} символов")
+                    return
         try:
             symbols, rank_map, _ = await asyncio.to_thread(build_midcap_universe, self.rank_start, self.rank_end)
             if not symbols:
@@ -997,6 +1087,82 @@ class MidcapScreener:
             elif sym_type in EXCLUDED_SYMBOL_TYPES:
                 drop[sym] = f"symbolType={sym_type}"
         return self._drop_symbols(drop, "tradability")
+
+    # -----------------------------------------------------------------------
+    # Перестройка вселенной по обороту Bybit (периодически, раз в universe_refresh_sec)
+    # -----------------------------------------------------------------------
+    async def refresh_universe(self) -> int:
+        """Перестроить вселенную по 24h обороту если прошло universe_refresh_sec.
+
+        Добавляет новые символы (досаживает историю 1m+15m), убирает выпавшие
+        из топ-N (чистит кэши). Возвращает число изменений (добавлено + удалено).
+        """
+        if not self.use_turnover_universe or self.dry_run:
+            return 0
+        now = time.time()
+        if self.universe_refresh_sec <= 0:
+            return 0
+        if now - self._last_universe_refresh < self.universe_refresh_sec:
+            return 0
+
+        try:
+            new_symbols, new_rank_map, _ = await asyncio.to_thread(
+                build_universe_by_turnover, self.top_n_turnover, self.min_turnover_usdt)
+        except Exception as e:  # noqa: BLE001
+            log(f"refresh universe по обороту ошибка: {e}")
+            self._last_universe_refresh = now - self.universe_refresh_sec * 0.9
+            return 0
+
+        if not new_symbols:
+            self._last_universe_refresh = now
+            return 0
+
+        old_set = set(self.symbols)
+        new_set = set(new_symbols)
+        added = new_set - old_set
+        removed = old_set - new_set
+
+        if removed:
+            drop = {s: "turnover_out" for s in removed}
+            self._drop_symbols(drop, "turnover_refresh")
+
+        if added:
+            log(f"universe refresh: +{len(added)} -{len(removed)} символов, "
+                f"пул был {len(old_set)}, станет {len(new_set)}")
+            min_1m = min_history_1m(self.natr_period, self.uhlo_length)
+            min_15m = min_history_15m(self.uhlo_length_15m)
+            sem = asyncio.Semaphore(self.concurrency)
+
+            async def seed_one(sym: str):
+                try:
+                    rows, rows15 = await asyncio.gather(
+                        asyncio.to_thread(fetch_klines_rest, BYBIT_REST, sym, "1", SEED_LIMIT_1M),
+                        asyncio.to_thread(fetch_klines_rest, BYBIT_REST, sym, "15", SEED_LIMIT_15M),
+                    )
+                    dq = deque(rows, maxlen=50)
+                    dq15 = deque(rows15, maxlen=50)
+                    self.klines_cache[sym] = dq
+                    self.klines_cache_15m[sym] = dq15
+                except Exception as e:  # noqa: BLE001
+                    log(f"seed new {sym} failed: {e}")
+                    self.klines_cache[sym] = deque(maxlen=50)
+                    self.klines_cache_15m[sym] = deque(maxlen=50)
+
+            await asyncio.gather(*(seed_one(s) for s in added))
+
+        self.symbols = new_symbols
+        self.rank_map = new_rank_map
+        self._last_universe_refresh = now
+
+        try:
+            if self.journal:
+                self.journal.write("universe_refresh", source="turnover",
+                                   added=sorted(added), removed=sorted(removed),
+                                   pool_size=len(new_symbols))
+        except Exception:  # noqa: BLE001
+            pass
+
+        return len(added) + len(removed)
 
     # -----------------------------------------------------------------------
     # Догон истории, если seed не удался (без него символ слепой часами)
@@ -1645,6 +1811,13 @@ class MidcapScreener:
                 await self.refresh_tradability()
             except Exception as e:  # noqa: BLE001
                 log(f"tradability error: {e}")
+            # Перестройка вселенной по обороту Bybit (раз в universe_refresh_sec)
+            try:
+                changes = await self.refresh_universe()
+                if changes:
+                    log(f"universe refresh: {changes} изменений, пул теперь {len(self.symbols)}")
+            except Exception as e:  # noqa: BLE001
+                log(f"universe refresh error: {e}")
             # RejectedCoins — троттлинг консоли раз в 5 минут, JSONL каждую минуту уже в _snapshot
             if iteration % 5 == 0 and hasattr(self, '_last_rejected_cnt') and self._last_rejected_cnt:
                 top = self._last_rejected_cnt.most_common(3)
@@ -1961,6 +2134,15 @@ def parse_args(argv=None):
     ap.add_argument("--ws-chunk", type=int, default=WS_CHUNK_SIZE, help="топиков на одно WS subscribe-сообщение (10)")
     ap.add_argument("--dry-run", action="store_true", help="синтетика без сети (демо)")
     ap.add_argument("--test", action="store_true", help="быстрый тест: duration 300с, interval 10с")
+    # Вселенная по обороту Bybit
+    ap.add_argument("--use-turnover-universe", action="store_true",
+                    help="выбирать вселенную по 24h обороту Bybit вместо ранга CoinGecko")
+    ap.add_argument("--top-n-turnover", type=int, default=600,
+                    help="топ-N по 24h обороту для вселенной (по умолчанию 600)")
+    ap.add_argument("--min-turnover-usdt", type=float, default=1000000,
+                    help="минимальный 24h оборот Bybit, USDT (по умолчанию 1 000 000)")
+    ap.add_argument("--universe-refresh-sec", type=int, default=60,
+                    help="период перестройки вселенной по обороту, секунд (0 — не перестраивать, дефолт 60)")
     return ap.parse_args(argv)
 
 
@@ -1976,6 +2158,9 @@ async def amain(argv=None):
         ws_url = BYBIT_WS_PUBLIC_TESTNET
     cfg = load_screener_config(args.config)
     natr_min, natr_max = resolve_natr_thresholds(args, cfg)
+    # Параметры вселенной по обороту: CLI > config.yml > дефолты
+    top_n_turnover = args.top_n_turnover if args.top_n_turnover is not None else int(cfg.get("top_n_turnover", 600))
+    min_turnover_usdt = args.min_turnover_usdt if args.min_turnover_usdt is not None else float(cfg.get("min_turnover_usdt", 1_000_000))
     log(f"NATR пороги: min={natr_min} ({natr_source(args, cfg, 'natr_min')}), "
         f"max={natr_max} ({natr_source(args, cfg, 'natr_max')}), config={args.config}")
     screener = MidcapScreener(
@@ -1990,6 +2175,11 @@ async def amain(argv=None):
         stale_exit_sec=args.stale_exit_sec,
         concurrency=args.concurrency, dry_run=args.dry_run,
         ws_url=ws_url, ws_chunk=args.ws_chunk,
+        # Вселенная по обороту
+        use_turnover_universe=args.use_turnover_universe,
+        top_n_turnover=top_n_turnover,
+        min_turnover_usdt=min_turnover_usdt,
+        universe_refresh_sec=args.universe_refresh_sec,
     )
     await screener.run()
     return screener._exit_code
