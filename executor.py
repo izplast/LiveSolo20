@@ -1705,6 +1705,8 @@ class DcaBot:
             "symbol": symbol,
             "side": side,
             "natr": _diag_float(sig, "natr"),
+            "adx_at_entry": _diag_float(sig, "adx"),
+            "vol_ratio_at_entry": _f(sig.get("volume_ratio")),
             "open_ts": recv_ts,
             "signal_ts": int(sig.get("ts") or recv_ts),
             "signal_price": _f(sig.get("price") or ref),
@@ -3035,20 +3037,36 @@ class DcaBot:
         c["closed"] = True
         qty = _f(c.get("closed_qty")) or _f(c.get("qty"))
         price = _f(c.get("exit_price")) or _f(c.get("avg_entry"))
+        # slippage: ожидаемая цена выхода (TP или стоп) vs фактическая
+        expected_exit = _f(c.get("tp_price")) or _f(c.get("stop_level"))
+        slippage_pct = None
+        if expected_exit and expected_exit > 0 and price > 0:
+            if c["side"] == "Buy":
+                slippage_pct = (price - expected_exit) / expected_exit * 100
+            else:
+                slippage_pct = (expected_exit - price) / expected_exit * 100
         self.journal.cycle_closed(c["cycle_id"], c["symbol"],
                                   exit_reason=reason,
                                   pnl=None if missing else round(pnl, 4),
                                   close_ts=int(time.time() * 1000),
                                   side=c["side"], qty=qty,
                                   notional=_f(qty * price),
+                                  nominal_at_exit=round(_f(qty * price), 4),
                                   avg_price=c.get("avg_entry"),
                                   exit_price=price,
+                                  stop_level=c.get("stop_level"),
+                                  slippage_pct=round(slippage_pct, 4)
+                                  if slippage_pct is not None else None,
+                                  dca_filled=bool(c.get("docups", 0) > 0),
                                   trigger_price=c.get("trigger_price"),
                                   trigger_type=c.get("trigger_type"),
                                   closing_order_id=c.get("closing_order_id"),
                                   funding=round(_f(c.get("funding")), 8),
                                   pnl_source=(c.get("pnl_source")
-                                              or "fills"))
+                                              or "fills"),
+                                  adx_at_entry=c.get("adx_at_entry"),
+                                  vol_ratio_at_entry=c.get(
+                                      "vol_ratio_at_entry"))
         logger.info("цикл %s закрыт: %s pnl=%s", c["symbol"], reason,
                     "missing" if missing else f"{pnl:.4f}")
         for key in ("pnl_pending", "pnl_retry_at", "pnl_retry_reason",
