@@ -1489,25 +1489,39 @@ class DcaBot:
                              age_ms=recv_ts - sig_ts)
                 return
         # ── Entry-guard: волюм и возраст сигнала ──────────────────────────
+        # sig.ts — время открытия M1-свечи (как в скринере). Сигнал генерируется
+        # при закрытии свечи, т.е. через 60с после sig_ts. Возраст считаем от
+        # момента закрытия свечи, иначе лимит 90 с отсечёт почти все сигналы.
+        SIGNAL_BAR_AGE_MS = 60_000  # M1: от открытия до закрытия свечи
         if self.entry_max_signal_age_sec > 0:
             sig_ts = int(sig.get("ts") or 0)
-            if sig_ts and recv_ts - sig_ts > self.entry_max_signal_age_sec * 1000:
-                self._reject(sig_id, "entry_blocked", symbol=symbol,
-                             reject_reason="signal_stale",
-                             age_ms=recv_ts - sig_ts,
-                             max_age_sec=self.entry_max_signal_age_sec)
-                return
+            if sig_ts:
+                sig_close_ts = sig_ts + SIGNAL_BAR_AGE_MS
+                age_ms = recv_ts - sig_close_ts
+                if age_ms > self.entry_max_signal_age_sec * 1000:
+                    self._reject(sig_id, "entry_blocked", symbol=symbol,
+                                 reject_reason="signal_stale",
+                                 signal_age_sec=round(age_ms / 1000, 1),
+                                 age_ms=age_ms,
+                                 max_age_sec=self.entry_max_signal_age_sec)
+                    return
         vol_ratio = _f(sig.get("volume_ratio"))
         if vol_ratio <= 0:
             d = sig.get("diagnostics") or {}
             vol_ratio = _f(d.get("vol_ratio"))
-        if self.entry_min_vol_ratio > 0 and vol_ratio > 0 \
-                and vol_ratio < self.entry_min_vol_ratio:
-            self._reject(sig_id, "entry_blocked", symbol=symbol,
-                         reject_reason="low_vol_ratio",
-                         vol_ratio=round(vol_ratio, 4),
-                         min_vol_ratio=self.entry_min_vol_ratio)
-            return
+        if self.entry_min_vol_ratio > 0:
+            if vol_ratio <= 0:
+                self._reject(sig_id, "entry_blocked", symbol=symbol,
+                             reject_reason="vol_ratio_missing",
+                             signal_age_sec=0.0)
+                return
+            if vol_ratio < self.entry_min_vol_ratio:
+                self._reject(sig_id, "entry_blocked", symbol=symbol,
+                             reject_reason="low_vol_ratio",
+                             vol_ratio=round(vol_ratio, 4),
+                             min_vol_ratio=self.entry_min_vol_ratio,
+                             signal_age_sec=0.0)
+                return
         # ── Риск-гард: пауза после стопов ─────────────────────────────────
         now_ms = int(time.time() * 1000)
         if self.risk_paused_until and now_ms < self.risk_paused_until:
