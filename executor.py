@@ -1190,7 +1190,15 @@ class DcaBot:
                  max_exit_slippage_pct: float = 0.5,
                  exit_force_after_sec: float = 180.0,
                  signal_poll_sec: float = 0.5,
-                 short_dca_enabled: bool = True) -> None:
+                 short_dca_enabled: bool = True,
+                 # Риск-гард: пауза после стопов и дневной лимит убытка.
+                 risk_max_consecutive_stops: int = 0,
+                 risk_pause_after_stops_min: int = 0,
+                 risk_day_reset_utc_hour: int = 0,
+                 risk_max_daily_loss_usdt: float = 0.0,
+                 # Entry-guard: фильтр сигналов на входе.
+                 entry_min_vol_ratio: float = 0.0,
+                 entry_max_signal_age_sec: int = 0) -> None:
         self.p = p
         self.bp = bp
         self.client = client
@@ -1205,18 +1213,11 @@ class DcaBot:
         self.exit_retry_delays = (1.0, 2.0, 4.0)
         self.max_signal_age = max_signal_age
         # ── защита от проскальзывания на выходах (SC-004: p95 close до 10%) ──
-        # Выход сначала пробует стать maker'ом (PostOnly-лимитка у лучшей
-        # встречной цены) с таймаутом; маркет-ордер разрешён только если
-        # полуспред стакана укладывается в max_exit_slippage_pct, иначе
-        # попытка maker повторяется до дедлайна exit_force_after_sec, после
-        # которого позиция закрывается маркетом безусловно (страховка от
-        # «вечного» выхода по стопу/таймеру).
         self.exit_maker_enabled = bool(exit_maker_enabled)
         self.exit_maker_timeout_sec = max(0.0, _f(exit_maker_timeout_sec))
         self.max_exit_slippage_pct = max(0.0, _f(max_exit_slippage_pct))
         self.exit_force_after_sec = max(0.0, _f(exit_force_after_sec))
         self.signal_poll_sec = max(0.05, _f(signal_poll_sec) or 0.5)
-        # Шорты без DCA: один вход и стоп от него (лобби B).
         self.short_dca_enabled = bool(short_dca_enabled)
         self.pnl_retry_sec = 60.0
         self.orphan_recheck_sec = 60.0
@@ -1227,6 +1228,18 @@ class DcaBot:
         self._orphans_total = 0
         self._instruments: dict[str, InstrumentInfo] = {}
         self._last_prices: dict[str, float] = {}
+        # ── Риск-гард: состояние (сохраняется в стейте) ───────────────────
+        self.risk_max_consecutive_stops = int(risk_max_consecutive_stops)
+        self.risk_pause_after_stops_min = int(risk_pause_after_stops_min)
+        self.risk_day_reset_utc_hour = int(risk_day_reset_utc_hour)
+        self.risk_max_daily_loss_usdt = float(risk_max_daily_loss_usdt)
+        self.risk_consecutive_stops: int = 0
+        self.risk_paused_until: int = 0  # мс, 0 = не на паузе
+        self.risk_daily_pnl_usdt: float = 0.0
+        self.risk_last_reset_date: str = ""  # "YYYY-MM-DD"
+        # ── Entry-guard ──────────────────────────────────────────────────
+        self.entry_min_vol_ratio = float(entry_min_vol_ratio)
+        self.entry_max_signal_age_sec = int(entry_max_signal_age_sec)
         self._load_state()
 
     # ── состояние ─────────────────────────────────────────────────────────────
@@ -1241,6 +1254,12 @@ class DcaBot:
             self.offset = int(st.get("offset") or 0)
             self.processed = set(str(x) for x in (st.get("processed_ids") or []))
             self.cycles = {str(k): v for k, v in (st.get("cycles") or {}).items()}
+            # Риск-гард: восстановить состояние после рестарта.
+            rg = st.get("risk_guard") or {}
+            self.risk_consecutive_stops = int(rg.get("consecutive_stops", 0))
+            self.risk_paused_until = int(rg.get("paused_until", 0))
+            self.risk_daily_pnl_usdt = float(rg.get("daily_pnl_usdt", 0.0))
+            self.risk_last_reset_date = str(rg.get("last_reset_date", ""))
         except (OSError, ValueError):
             pass  # первый запуск
 
@@ -1250,6 +1269,12 @@ class DcaBot:
             "processed_ids": list(self.processed)[-1000:],
             "cycles": {cid: c for cid, c in self.cycles.items()
                        if not c.get("closed")},
+            "risk_guard": {
+                "consecutive_stops": self.risk_consecutive_stops,
+                "paused_until": self.risk_paused_until,
+                "daily_pnl_usdt": self.risk_daily_pnl_usdt,
+                "last_reset_date": self.risk_last_reset_date,
+            },
         }
         tmp = self.state_path + ".tmp"
         try:
@@ -1258,6 +1283,83 @@ class DcaBot:
             os.replace(tmp, self.state_path)
         except OSError as e:
             logger.warning("не удалось сохранить стейт %s: %s", self.state_path, e)
+
+    # ── риск-гард: обновление после закрытия цикла ──────────────────────────
+
+    def _utc_date_key(self, ts_ms: int) -> str:
+        """Дата суток с учётом сброса в risk_day_reset_utc_hour по UTC."""
+        from datetime import datetime, timezone, timedelta
+        dt = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc)
+        if dt.hour < self.risk_day_reset_utc_hour:
+            dt = dt - timedelta(days=1)
+        return dt.strftime("%Y-%m-%d")
+
+    def _risk_reset_if_new_day(self, now_ms: int) -> None:
+        """Если наступили новые сутки — сбросить дневной PnL и дату."""
+        today = self._utc_date_key(now_ms)
+        if self.risk_last_reset_date != today:
+            self.risk_daily_pnl_usdt = 0.0
+            self.risk_last_reset_date = today
+
+    def _update_risk_after_close(self, c: dict, reason: str) -> None:
+        """Обновить счётчики риск-гарда после закрытия цикла.
+
+        Стоп: exchange_sl / hard_sl → +1 к счётчику подряд идущих стопов.
+        Тейк: take_profit → сброс счётчика в 0.
+        При достижении max_consecutive_stops → пауза на pause_after_stops_min.
+        Дневной PnL accumulates; при превышении max_daily_loss_usdt — daily_limit_hit.
+        """
+        now_ms = int(time.time() * 1000)
+        self._risk_reset_if_new_day(now_ms)
+
+        pnl = _f(c.get("realized_pnl")) - _f(c.get("fee", 0.0))
+        self.risk_daily_pnl_usdt += pnl
+
+        is_stop = reason in ("exchange_sl", "hard_sl")
+        is_tp = reason == "take_profit"
+
+        if is_stop:
+            self.risk_consecutive_stops += 1
+            if (self.risk_max_consecutive_stops > 0
+                    and self.risk_consecutive_stops >= self.risk_max_consecutive_stops
+                    and not self.risk_paused_until):
+                self.risk_paused_until = now_ms + self.risk_pause_after_stops_min * 60_000
+                self.journal.write("risk_pause_started",
+                                   consecutive_stops=self.risk_consecutive_stops,
+                                   pause_min=self.risk_pause_after_stops_min,
+                                   paused_until=self.risk_paused_until,
+                                   daily_pnl_usdt=round(self.risk_daily_pnl_usdt, 4))
+                logger.warning(
+                    "риск-гард: %d стопа подряд → пауза %d мин до %s",
+                    self.risk_consecutive_stops, self.risk_pause_after_stops_min,
+                    self._kyiv_ts(self.risk_paused_until))
+        elif is_tp:
+            if self.risk_consecutive_stops > 0:
+                self.journal.write("risk_pause_ended",
+                                   consecutive_stops=self.risk_consecutive_stops,
+                                   reason="take_profit_reset")
+                logger.info("риск-гард: тейк сбросил счётчик стопов (%d → 0)",
+                            self.risk_consecutive_stops)
+            self.risk_consecutive_stops = 0
+
+        # Дневной лимит убытка
+        if (self.risk_max_daily_loss_usdt > 0
+                and self.risk_daily_pnl_usdt <= -self.risk_max_daily_loss_usdt):
+            self.journal.write("daily_limit_hit",
+                               daily_pnl_usdt=round(self.risk_daily_pnl_usdt, 4),
+                               limit_usdt=self.risk_max_daily_loss_usdt,
+                               reset_hour=self.risk_day_reset_utc_hour)
+            logger.warning(
+                "риск-гард: дневной лимит убытка %.2f USDT достигнут (PnL %.2f)",
+                self.risk_max_daily_loss_usdt, self.risk_daily_pnl_usdt)
+
+        self._save_state()
+
+    @staticmethod
+    def _kyiv_ts(ms: int) -> str:
+        from datetime import datetime, timezone, timedelta
+        return (datetime.fromtimestamp(ms / 1000, tz=timezone.utc)
+                + timedelta(hours=3)).strftime("%H:%M:%S")
 
     # ── главный цикл ──────────────────────────────────────────────────────────
 
@@ -1385,6 +1487,44 @@ class DcaBot:
                 self._reject(sig_id, "stale", symbol=symbol,
                              age_ms=recv_ts - sig_ts)
                 return
+        # ── Entry-guard: волюм и возраст сигнала ──────────────────────────
+        if self.entry_max_signal_age_sec > 0:
+            sig_ts = int(sig.get("ts") or 0)
+            if sig_ts and recv_ts - sig_ts > self.entry_max_signal_age_sec * 1000:
+                self._reject(sig_id, "entry_blocked", symbol=symbol,
+                             reason="signal_stale",
+                             age_ms=recv_ts - sig_ts,
+                             max_age_sec=self.entry_max_signal_age_sec)
+                return
+        vol_ratio = _f(sig.get("volume_ratio"))
+        if vol_ratio <= 0:
+            d = sig.get("diagnostics") or {}
+            vol_ratio = _f(d.get("vol_ratio"))
+        if self.entry_min_vol_ratio > 0 and vol_ratio > 0 \
+                and vol_ratio < self.entry_min_vol_ratio:
+            self._reject(sig_id, "entry_blocked", symbol=symbol,
+                         reason="low_vol_ratio",
+                         vol_ratio=round(vol_ratio, 4),
+                         min_vol_ratio=self.entry_min_vol_ratio)
+            return
+        # ── Риск-гард: пауза после стопов ─────────────────────────────────
+        now_ms = int(time.time() * 1000)
+        if self.risk_paused_until and now_ms < self.risk_paused_until:
+            self._reject(sig_id, "entry_blocked", symbol=symbol,
+                         reason="risk_pause",
+                         paused_until=self.risk_paused_until,
+                         remaining_ms=self.risk_paused_until - now_ms,
+                         consecutive_stops=self.risk_consecutive_stops)
+            return
+        # ── Риск-гард: дневной лимит убытка ───────────────────────────────
+        self._risk_reset_if_new_day(now_ms)
+        if (self.risk_max_daily_loss_usdt > 0
+                and self.risk_daily_pnl_usdt <= -self.risk_max_daily_loss_usdt):
+            self._reject(sig_id, "entry_blocked", symbol=symbol,
+                         reason="daily_loss_limit",
+                         daily_pnl_usdt=round(self.risk_daily_pnl_usdt, 4),
+                         limit_usdt=self.risk_max_daily_loss_usdt)
+            return
         if sig_id in self.processed:
             self._reject(sig_id, "duplicate", symbol=symbol)
             return
@@ -1842,7 +1982,7 @@ class DcaBot:
         # подтягивается к фактической средней (только ужесточение).
         tightened = self._tighten_stop_after_dca(c)
         if sync_stop or tightened:
-            self._sync_exchange_stop(c)
+            self._sync_exchange_stop(c, rearm=tightened)
 
     def _tighten_stop_after_dca(self, c: dict) -> bool:
         """Подтянуть стоп после докупки к фактической средней входа.
@@ -1972,14 +2112,38 @@ class DcaBot:
             self._close(c, "take_profit", price, now, fee)
         return True
 
-    def _sync_exchange_stop(self, c: dict) -> None:
+    def _verify_exchange_stop(self, c: dict, px: float) -> bool:
+        """Проверить, что стоп реально стоит на бирже (через get_position).
+
+        Bybit position.stopLoss должен совпадать с px (с допуском тика).
+        """
+        try:
+            pos = self.client.get_position(c["symbol"])
+        except Exception:
+            return False
+        if not pos:
+            return False
+        sl = _f(pos.get("stopLoss") or pos.get("stop_loss") or 0)
+        if sl <= 0:
+            return False
+        tick = _f(c.get("tick_size"))
+        if tick > 0:
+            # допуск ±1 тик из-за квантования цены на бирже
+            return abs(sl - px) <= tick
+        return abs(sl - px) < 1e-9
+
+    def _sync_exchange_stop(self, c: dict, *, rearm: bool = False) -> None:
         """Выставить/обновить биржевой stopLoss = stop_level.
 
         Страховка от смерти процесса: сработает на бирже, даже если бот мёртв.
         Ботовый hard_sl остаётся вторым контуром (paper, обрыв API).
         Если стоп уже по ту сторону mark — биржа такой отклонит, поэтому
-        сразу закрываем ботом (_close_fast). Прочие ошибки постановки —
-        stop_arm_failed в журнал, повтор на следующем такте.
+        сразу закрываем ботом (_close_fast). После set_trading_stop проверяем,
+        что стоп реально висит на позиции; при неудаче — повтор до N раз,
+        затем закрытие по рынку и stop_rearm_failed.
+
+        rearm — True если это повторная установка после DCA (тогда логируем
+        stop_rearmed вместо stop_armed).
         """
         lvl = c.get("stop_level")
         if not lvl or _f(c.get("qty")) <= 0 or c.get("closed") or c.get("closing"):
@@ -1991,28 +2155,51 @@ class DcaBot:
         if mark > 0 and self._stop_breached(c["side"], mark, px):
             self._close_fast(c, "hard_sl")
             return
-        try:
-            resp = self.client.set_trading_stop(
-                c["symbol"], str(px), trigger="MarkPrice")
-            c["stop_price"] = px
-            c["stop_armed"] = True
-            self.journal.write("stop_armed", cycle_id=c["cycle_id"],
-                               symbol=c["symbol"], stop_price=px,
-                               stop_level=c.get("stop_level"), side=c["side"],
-                               qty=_f(c.get("qty")),
-                               notional=_f(c.get("qty")) * px,
-                               avg_price=c.get("avg_entry"),
-                               bybit_response=resp if resp is not None else {})
-        except Exception as e:  # noqa: BLE001
-            if self._is_zero_position_error(e) \
-                    and self._finalize_flat_cycle(c):
-                return
-            if self._stop_breached(c["side"], self._stop_mark(c["symbol"]), px):
-                self._close_fast(c, "hard_sl")
-            else:
-                self.journal.write("stop_arm_failed", cycle_id=c["cycle_id"],
-                                   symbol=c["symbol"], stop_price=px,
-                                   error=str(e))
+        # Установить стоп с верификацией и повторами.
+        max_attempts = 3
+        for attempt in range(1, max_attempts + 1):
+            try:
+                resp = self.client.set_trading_stop(
+                    c["symbol"], str(px), trigger="MarkPrice")
+                # Верификация: стоп виден в позиции биржи?
+                if self._verify_exchange_stop(c, px):
+                    c["stop_price"] = px
+                    c["stop_armed"] = True
+                    kind = "stop_rearmed" if rearm else "stop_armed"
+                    self.journal.write(kind, cycle_id=c["cycle_id"],
+                                       symbol=c["symbol"], stop_price=px,
+                                       stop_level=c.get("stop_level"),
+                                       side=c["side"], qty=_f(c.get("qty")),
+                                       notional=_f(c.get("qty")) * px,
+                                       avg_price=c.get("avg_entry"),
+                                       attempt=attempt,
+                                       bybit_response=resp if resp is not None else {})
+                    logger.info("стоп %s на бирже: %.8g (попытка %d, %s)",
+                                c["symbol"], px, attempt,
+                                "переустановлен" if rearm else "установлен")
+                    return
+                # Стоп не виден в позиции — повтор.
+                logger.warning("стоп %s не подтверждён биржей, попытка %d/%d",
+                               c["symbol"], attempt, max_attempts)
+                time.sleep(0.5 * attempt)
+            except Exception as e:  # noqa: BLE001
+                if self._is_zero_position_error(e) \
+                        and self._finalize_flat_cycle(c):
+                    return
+                logger.warning("set_trading_stop %s ошибка %d/%d: %s",
+                               c["symbol"], attempt, max_attempts, e)
+                time.sleep(0.5 * attempt)
+        # Все попытки исчерпаны — закрываем по рынку, логируем неудачу.
+        self.journal.write("stop_rearm_failed", cycle_id=c["cycle_id"],
+                           symbol=c["symbol"], stop_price=px,
+                           stop_level=c.get("stop_level"), side=c["side"],
+                           qty=_f(c.get("qty")),
+                           notional=_f(c.get("qty")) * px,
+                           avg_price=c.get("avg_entry"),
+                           attempts=max_attempts)
+        logger.error("стоп %s не удалось переустановить за %d попыток — "
+                     "закрытие по рынку", c["symbol"], max_attempts)
+        self._close_fast(c, "hard_sl")
 
     def _stop_mark(self, symbol: str) -> float:
         try:
@@ -2867,6 +3054,8 @@ class DcaBot:
         for key in ("pnl_pending", "pnl_retry_at", "pnl_retry_reason",
                     "pnl_missing"):
             c.pop(key, None)
+        # Риск-гард: обновить счётчики стопов и дневной PnL.
+        self._update_risk_after_close(c, reason)
         self.cycles.pop(c["cycle_id"], None)
 
     def _close(self, c: dict, reason: str, price: float, now: int, fee: float) -> None:
@@ -3324,6 +3513,8 @@ def main(argv: list[str] | None = None) -> int:
         bot_config.read_section(args.config, "bybit"), env=os.environ)
     sc_raw = bot_config.read_section(args.config, "screener")
     screener_path = str(sc_raw.get("journal_path") or "logs/screener-events.jsonl")
+    rg_raw = bot_config.read_section(args.config, "risk_guard")
+    eg_raw = bot_config.read_section(args.config, "entry_guard")
 
     mode = "live" if args.live else "paper"
     if mode == "live" and (not bybit_cfg.api_key or not bybit_cfg.api_secret):
@@ -3370,6 +3561,12 @@ def main(argv: list[str] | None = None) -> int:
         exit_force_after_sec=_f(dca_raw.get("exit_force_after_sec") or 180),
         short_dca_enabled=bool(dca_raw.get("short_dca_enabled", True)),
         signal_poll_sec=_f(bot_section.get("signal_poll_sec") or 0.5),
+        risk_max_consecutive_stops=int(_f(rg_raw.get("max_consecutive_stops") or 0)),
+        risk_pause_after_stops_min=int(_f(rg_raw.get("pause_after_stops_min") or 0)),
+        risk_day_reset_utc_hour=int(_f(rg_raw.get("day_reset_utc_hour") or 0)),
+        risk_max_daily_loss_usdt=_f(rg_raw.get("max_daily_loss_usdt") or 0),
+        entry_min_vol_ratio=_f(eg_raw.get("min_vol_ratio") or 0),
+        entry_max_signal_age_sec=int(_f(eg_raw.get("max_signal_age_sec") or 0)),
     )
     try:
         if args.once:
