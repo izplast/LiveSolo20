@@ -498,7 +498,8 @@ class BybitClient:
             "category": "linear", "symbol": symbol,
             "stopLoss": stop_loss if stop_loss else "0",
             "slTriggerBy": trigger,
-            "positionIdx": 0})
+            "positionIdx": 0,
+            "tpslMode": "Full"})  # стоп покрывает весь объём позиции (Full, не Partial)
 
     def create_order(self, *, symbol: str, side: str, order_type: str, qty: float,
                      price: float | None = None, reduce_only: bool = False,
@@ -2185,6 +2186,32 @@ class DcaBot:
                                c["symbol"], attempt, max_attempts)
                 time.sleep(0.5 * attempt)
             except Exception as e:  # noqa: BLE001
+                # 34040 "not modified" — стоп уже стоит по нужной цене,
+                # считаем успехом и верифицируем через get_position.
+                if "34040" in str(e):
+                    if self._verify_exchange_stop(c, px):
+                        c["stop_price"] = px
+                        c["stop_armed"] = True
+                        kind = "stop_rearmed" if rearm else "stop_armed"
+                        self.journal.write(kind, cycle_id=c["cycle_id"],
+                                           symbol=c["symbol"], stop_price=px,
+                                           stop_level=c.get("stop_level"),
+                                           side=c["side"],
+                                           qty=_f(c.get("qty")),
+                                           notional=_f(c.get("qty")) * px,
+                                           avg_price=c.get("avg_entry"),
+                                           attempt=attempt,
+                                           bybit_response={"retCode": 34040,
+                                                           "retMsg": "not modified"})
+                        logger.info("стоп %s уже на бирже (34040): %.8g "
+                                    "(попытка %d)", c["symbol"], px, attempt)
+                        return
+                    # 34040 но стопа нет в позиции — повторяем попытку
+                    logger.warning("стоп %s 34040, но не виден в позиции, "
+                                   "повтор %d/%d", c["symbol"], attempt,
+                                   max_attempts)
+                    time.sleep(0.5 * attempt)
+                    continue
                 if self._is_zero_position_error(e) \
                         and self._finalize_flat_cycle(c):
                     return
