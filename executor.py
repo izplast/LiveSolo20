@@ -1492,7 +1492,7 @@ class DcaBot:
             sig_ts = int(sig.get("ts") or 0)
             if sig_ts and recv_ts - sig_ts > self.entry_max_signal_age_sec * 1000:
                 self._reject(sig_id, "entry_blocked", symbol=symbol,
-                             reason="signal_stale",
+                             reject_reason="signal_stale",
                              age_ms=recv_ts - sig_ts,
                              max_age_sec=self.entry_max_signal_age_sec)
                 return
@@ -1503,7 +1503,7 @@ class DcaBot:
         if self.entry_min_vol_ratio > 0 and vol_ratio > 0 \
                 and vol_ratio < self.entry_min_vol_ratio:
             self._reject(sig_id, "entry_blocked", symbol=symbol,
-                         reason="low_vol_ratio",
+                         reject_reason="low_vol_ratio",
                          vol_ratio=round(vol_ratio, 4),
                          min_vol_ratio=self.entry_min_vol_ratio)
             return
@@ -1511,7 +1511,7 @@ class DcaBot:
         now_ms = int(time.time() * 1000)
         if self.risk_paused_until and now_ms < self.risk_paused_until:
             self._reject(sig_id, "entry_blocked", symbol=symbol,
-                         reason="risk_pause",
+                         reject_reason="risk_pause",
                          paused_until=self.risk_paused_until,
                          remaining_ms=self.risk_paused_until - now_ms,
                          consecutive_stops=self.risk_consecutive_stops)
@@ -1521,7 +1521,7 @@ class DcaBot:
         if (self.risk_max_daily_loss_usdt > 0
                 and self.risk_daily_pnl_usdt <= -self.risk_max_daily_loss_usdt):
             self._reject(sig_id, "entry_blocked", symbol=symbol,
-                         reason="daily_loss_limit",
+                         reject_reason="daily_loss_limit",
                          daily_pnl_usdt=round(self.risk_daily_pnl_usdt, 4),
                          limit_usdt=self.risk_max_daily_loss_usdt)
             return
