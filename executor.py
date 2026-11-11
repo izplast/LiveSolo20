@@ -3078,14 +3078,17 @@ class DcaBot:
         c["closed"] = True
         qty = _f(c.get("closed_qty")) or _f(c.get("qty"))
         price = _f(c.get("exit_price")) or _f(c.get("avg_entry"))
-        # slippage: ожидаемая цена выхода (TP или стоп) vs фактическая
+        # slippage: ожидаемая цена выхода (TP или стоп) vs фактическая.
+        # Положительное значение = хуже ожидаемого (проскальзывание против позиции).
         expected_exit = _f(c.get("tp_price")) or _f(c.get("stop_level"))
         slippage_pct = None
         if expected_exit and expected_exit > 0 and price > 0:
             if c["side"] == "Buy":
-                slippage_pct = (price - expected_exit) / expected_exit * 100
-            else:
+                # Buy (лонг), выход = Sell: хуже = цена ниже ожидаемой
                 slippage_pct = (expected_exit - price) / expected_exit * 100
+            else:
+                # Sell (шорт), выход = Buy: хуже = цена выше ожидаемой
+                slippage_pct = (price - expected_exit) / expected_exit * 100
         self.journal.cycle_closed(c["cycle_id"], c["symbol"],
                                   exit_reason=reason,
                                   pnl=None if missing else round(pnl, 4),
