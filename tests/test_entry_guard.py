@@ -122,8 +122,8 @@ def test_stale_signal_blocked():
                     stop_pct=2.5, sl_atr_mult=0.0)
     bot = _setup_entry_guard_bot(p, min_vol_ratio=0.0, max_signal_age_sec=90)
 
-    # сигнал старше 90 сек но моложе 300 сек
-    old_ts = int(time.time() * 1000) - 120 * 1000  # 120 сек назад
+    # сигнал старше 90 сек но моложе 300 сек (с поправкой +60с на закрытие свечи)
+    old_ts = int(time.time() * 1000) - 200 * 1000  # 200 сек назад открытие → 140с после закрытия
     sig = _make_signal(ts_ms=old_ts, vol_ratio=2.0)
     recv_ts = int(time.time() * 1000)
 
