@@ -97,6 +97,11 @@ BYBIT_REST = "https://api.bybit.com"
 BYBIT_WS_PUBLIC = "wss://stream.bybit.com/v5/public/linear"
 BYBIT_WS_PUBLIC_TESTNET = "wss://stream-testnet.bybit.com/v5/public/linear"
 
+# Источник сигнала: попадает в signal["source"] и в поле screener журнала.
+# Тег в signal_id ("...:1:...") — это tf_fast (M1), а не имя источника,
+# поэтому бот берёт источник из этого поля.
+SOURCE = "midcap"
+
 MIDCAP_START = 100
 MIDCAP_END = 2500  # увеличено с 700 до 2500 для пула ~600 монет (700→254, 1500→422, 2500→~600)
 
@@ -1434,10 +1439,12 @@ class MidcapScreener:
                 "rank": sig.rank,
                 "atr": sig.atr,
                 "volume_ratio": sig.volume_ratio,
+                "source": SOURCE,
             }
             if diagnostics:
                 sig_payload["diagnostics"] = diagnostics
-            self.journal.write("signal_sent", signal=sig_payload)
+            self.journal.write("signal_sent", signal=sig_payload,
+                               screener=SOURCE)
             # Кулдаун ставится только после фактической отправки сигнала:
             # снапшот/оценка символа больше не «съедают» окно кулдауна.
             self.last_signal_ts[sig.symbol] = sig.ts_ms

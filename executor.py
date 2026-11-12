@@ -174,6 +174,36 @@ _TRADABILITY_RETCODE_RE = re.compile(r"""retcode["']?\s*[:=]?\s*["']?(\d+)""",
 # порог «от открытия» = max_signal_age + SIGNAL_BAR_AGE_MS.
 SIGNAL_BAR_AGE_MS = 60_000
 
+# Источник сигнала: поле signal["source"] (dmi5 и midcap пишут его явно) либо,
+# для старых записей, тег в signal_id "SYM:<tag>:<ts>". ВАЖНО: у прод-скринера
+# тег — это tf_fast ("1" = M1), а не имя источника; у dmi-скринера в теге
+# лежит "dmi5". Поэтому тег используем только как легаси-фолбэк.
+_SOURCE_ALIASES = {
+    # TODO: удалить алиас "1"→midcap, когда в журнале не останется
+    # midcap-строк без поля source (сейчас старые записи идут без него).
+    "1": "midcap",              # легаси: тег tf_fast в signal_id
+    "local_screener": "midcap",  # легаси: source из reference/screener.py
+}
+# Лимиты циклов на источник по умолчанию: 1 midcap + 2 dmi5 = потолок 3.
+DEFAULT_MAX_CYCLES_PER_SOURCE = {"midcap": 1, "dmi5": 2}
+# Источники, которые бот умеет различать, даже если лимит для них не задан.
+_KNOWN_SOURCES = frozenset(DEFAULT_MAX_CYCLES_PER_SOURCE)
+
+
+def signal_source_raw(sig: dict) -> str:
+    """Сырое значение источника: поле source, иначе тег signal_id, иначе """""
+    src = str(sig.get("source") or "").strip()
+    if not src:
+        parts = str(sig.get("signal_id") or "").split(":")
+        src = parts[1].strip() if len(parts) >= 3 else ""
+    return src
+
+
+def signal_source(sig: dict) -> str:
+    """Нормализованный источник сигнала ("midcap"/"dmi5"/"unknown")."""
+    src = signal_source_raw(sig)
+    return _SOURCE_ALIASES.get(src, src) if src else "unknown"
+
 
 def denylist_if_untradable(symbol: str, exc: BaseException | str) -> str | None:
     """Записать символ в data/untradable.json, если биржа отказала по 30228/110126.
@@ -1221,6 +1251,9 @@ class DcaBot:
                  exit_force_after_sec: float = 180.0,
                  signal_poll_sec: float = 0.5,
                  short_dca_enabled: bool = True,
+                 # Лимит одновременных циклов на источник сигналов
+                 # ({"midcap": 1, "dmi5": 2}); max_cycles остаётся потолком.
+                 max_cycles_per_source: dict[str, int] | None = None,
                  # Риск-гард: пауза после стопов и дневной лимит убытка.
                  risk_max_consecutive_stops: int = 0,
                  risk_pause_after_stops_min: int = 0,
@@ -1264,6 +1297,12 @@ class DcaBot:
         self.risk_paused_until: int = 0  # мс, 0 = не на паузе
         self.risk_daily_pnl_usdt: float = 0.0
         self.risk_last_reset_date: str = ""  # "YYYY-MM-DD"
+        # Лимиты по источникам: только положительные значения.
+        self.max_cycles_per_source: dict[str, int] = {
+            str(k): int(v) for k, v in (max_cycles_per_source or {}).items()
+            if _f(v) > 0}
+        self._unknown_sources_logged: set[str] = set()
+        self._known_sources = _KNOWN_SOURCES | set(self.max_cycles_per_source)
         self._offset_seeded = False
         self._load_state()
 
@@ -1559,11 +1598,40 @@ class DcaBot:
                          reason_detail="по символу уже открыт цикл")
             return
         open_n = sum(1 for c in self.cycles.values() if not c.get("closed"))
+        source, source_raw = self._classify_source(sig)
+        if source == "unknown":
+            # Неизвестный источник не имеет своей квоты: он живёт только в
+            # общем потолке max_cycles. Пишем отдельную причину в журнал,
+            # чтобы такие сигналы не растворялись среди обычных limit.
+            self._note_unknown_source(source_raw)
         if open_n >= self.bp.max_cycles:
+            if source == "unknown":
+                detail = (f"источник не распознан ({source_raw or '<пусто>'}), "
+                          f"открыто циклов {open_n} >= max {self.bp.max_cycles}")
+            else:
+                detail = (f"открыто циклов {open_n} >= max "
+                          f"{self.bp.max_cycles}")
             self._reject(sig_id, "limit", symbol=symbol,
-                         reason_detail=f"открыто циклов {open_n} >= max "
-                                       f"{self.bp.max_cycles}")
+                         reason_detail=detail,
+                         limit_kind="total", source=source,
+                         source_raw=source_raw, open_cycles=open_n,
+                         max_cycles=self.bp.max_cycles,
+                         unknown_source=(source == "unknown"))
             return
+        # Лимит на источник: один скринер не должен занимать все слоты.
+        src_limit = int(self.max_cycles_per_source.get(source) or 0)
+        if src_limit > 0:
+            open_src = sum(1 for c in self.cycles.values()
+                           if not c.get("closed")
+                           and self._classify_source(c)[0] == source)
+            if open_src >= src_limit:
+                self._reject(sig_id, "limit", symbol=symbol,
+                             reason_detail=f"источник {source}: открыто "
+                                           f"{open_src} >= лимит {src_limit}",
+                             limit_kind="per_source", source=source,
+                             source_raw=source_raw,
+                             open_cycles=open_src, max_cycles=src_limit)
+                return
         notional = planned_ladder_notional(self.p)
         if self.p.max_notional_usdt and notional > self.p.max_notional_usdt:
             self._reject(sig_id, "exchange_limits", symbol=symbol,
@@ -1614,6 +1682,41 @@ class DcaBot:
                            reason=reason, **extra)
         logger.info("сигнал %s отклонён: %s%s", sig_id, reason,
                     f" ({extra.get('reason_detail')})" if extra.get("reason_detail") else "")
+
+    def _classify_source(self, sig: dict) -> tuple[str, str]:
+        """(нормализованный источник, сырое значение).
+
+        Источники, которых нет ни в конфиге, ни в дефолтах, помечаются
+        "unknown": своей квоты у них нет, они идут только в общий потолок.
+        """
+        raw = signal_source_raw(sig)
+        src = signal_source(sig)
+        if src not in self._known_sources:
+            return "unknown", raw or src
+        return src, raw
+
+    def _note_unknown_source(self, raw: str) -> None:
+        """Отметить сигнал с нераспознанным источником (один раз на значение).
+
+        Квоты у такого источника нет: он занимает только общий слот
+        max_cycles. Событие source_unknown в журнале нужно, чтобы причина
+        отказов «limit» была видна отдельно от обычных лимитов.
+        """
+        key = raw or "<пусто>"
+        if key in self._unknown_sources_logged:
+            return
+        self._unknown_sources_logged.add(key)
+        logger.warning("источник сигнала не распознан: %r — такие сигналы "
+                       "идут только в общий потолок max_cycles=%d",
+                       key, self.bp.max_cycles)
+        try:
+            self.journal.write("source_unknown", source=raw or "",
+                               reason_detail="источник не сконфигурирован в "
+                                             "bot.max_cycles_per_source",
+                               limit_kind="total",
+                               max_cycles=self.bp.max_cycles)
+        except Exception as e:  # noqa: BLE001 — журнал не должен ронять бота
+            logger.debug("source_unknown: запись не удалась: %s", e)
 
     def _mark_processed(self, sig_id: str) -> None:
         self.processed.add(sig_id)
@@ -3608,6 +3711,17 @@ def main(argv: list[str] | None = None) -> int:
     sc_raw = bot_config.read_section(args.config, "screener")
     screener_path = str(sc_raw.get("journal_path") or "logs/screener-events.jsonl")
     rg_raw = bot_config.read_section(args.config, "risk_guard")
+    # Лимиты циклов на источник: дефолты из кода, значения из config поверх.
+    per_src_raw = bot_section.get("max_cycles_per_source") or {}
+    if not isinstance(per_src_raw, dict):
+        per_src_raw = {}
+    max_cycles_per_source = dict(DEFAULT_MAX_CYCLES_PER_SOURCE)
+    for _k, _v in per_src_raw.items():
+        try:
+            max_cycles_per_source[str(_k).strip()] = int(_v)
+        except (TypeError, ValueError):
+            logger.warning("max_cycles_per_source: %r=%r не число — игнор",
+                           _k, _v)
 
     mode = "live" if args.live else "paper"
     if mode == "live" and (not bybit_cfg.api_key or not bybit_cfg.api_secret):
@@ -3653,12 +3767,19 @@ def main(argv: list[str] | None = None) -> int:
         max_exit_slippage_pct=_f(dca_raw.get("max_exit_slippage_pct") or 0.5),
         exit_force_after_sec=_f(dca_raw.get("exit_force_after_sec") or 180),
         short_dca_enabled=bool(dca_raw.get("short_dca_enabled", True)),
+        max_cycles_per_source=max_cycles_per_source,
         signal_poll_sec=_f(bot_section.get("signal_poll_sec") or 0.5),
         risk_max_consecutive_stops=int(_f(rg_raw.get("max_consecutive_stops") or 0)),
         risk_pause_after_stops_min=int(_f(rg_raw.get("pause_after_stops_min") or 0)),
         risk_day_reset_utc_hour=int(_f(rg_raw.get("day_reset_utc_hour") or 0)),
         risk_max_daily_loss_usdt=_f(rg_raw.get("max_daily_loss_usdt") or 0),
     )
+    logger.info("лимиты циклов: всего %d, по источникам %s (порог возраста "
+                "сигнала: %s с)",
+                bp.max_cycles,
+                ", ".join(f"{k}={v}" for k, v in
+                          sorted(bot.max_cycles_per_source.items())) or "нет",
+                bot.max_signal_age or "выкл")
     try:
         if args.once:
             bot.once()

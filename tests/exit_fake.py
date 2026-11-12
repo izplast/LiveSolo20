@@ -138,6 +138,9 @@ def make_bot(client=None, **kw):
     bot.exit_maker_enabled, bot.exit_maker_timeout_sec = True, 15.0
     bot.max_exit_slippage_pct, bot.exit_force_after_sec = 0.5, 180.0
     bot.max_signal_age = 0  # по умолчанию выключен в фейках: сигналы «старые»
+    bot.max_cycles_per_source = {}  # лимиты по источникам выключены
+    bot._known_sources = set(E.DEFAULT_MAX_CYCLES_PER_SOURCE)
+    bot._unknown_sources_logged = set()
     # Риск-гард: дефолты (защита выключена) — иначе старые тесты падают на
     # отсутствующих атрибутах в _update_risk_after_close.
     bot.risk_max_consecutive_stops = 0
