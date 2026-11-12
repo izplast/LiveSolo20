@@ -1867,10 +1867,32 @@ class DcaBot:
     def _place(self, c: dict, *, side: str, order_type: str, qty: float,
                price: float | None, reduce_only: bool, tif: str, role: str,
                link: str) -> dict:
-        order = self.client.create_order(
-            symbol=c["symbol"], side=side, order_type=order_type, qty=qty,
-            price=price, reduce_only=reduce_only, time_in_force=tif,
-            order_link_id=link)
+        try:
+            order = self.client.create_order(
+                symbol=c["symbol"], side=side, order_type=order_type, qty=qty,
+                price=price, reduce_only=reduce_only, time_in_force=tif,
+                order_link_id=link)
+        except BybitApiError as e:
+            if e.ret_code == 110072:
+                # Ордер с таким orderLinkId уже существует на бирже
+                # (например, после сетевого сбоя при предыдущей попытке).
+                # Пробуем найти его через order_history или get_order;
+                # если найден и исполнен — продолжаем цикл как с открытым
+                # ордером, а не отвергаем сигнал.
+                existing = self._order_history_once(c, order_link_id=link)
+                if not existing:
+                    existing = self.client.get_order(c["symbol"], link)
+                if existing and _f(existing.get("cumExecQty", 0)) > 0:
+                    logger.info("ордер %s уже исполнен на бирже "
+                                "(110072 duplicate)", link)
+                    return existing
+                # Ордер есть на бирже, но не исполнен — отвергаем сигнал,
+                # т.к. не можем гарантировать его состояние.
+                if existing:
+                    logger.warning("ордер %s существует на бирже, но не "
+                                   "исполнен (110072)", link)
+                raise
+            raise
         c["links"][link] = {"role": role, "side": side, "qty": qty,
                             "price": price, "reduce_only": reduce_only,
                             "order_id": (order or {}).get("orderId")}
