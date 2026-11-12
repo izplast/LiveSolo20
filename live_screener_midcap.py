@@ -180,11 +180,13 @@ def fetch_bybit_instruments(base: str = BYBIT_REST) -> Dict[str, dict]:
         for it in res.get("list", []):
             if it.get("contractType") != "LinearPerpetual" or it.get("quoteCoin") != "USDT":
                 continue
+            delivery_time = it.get("deliveryTime")
             out[it["symbol"]] = {
                 "status": it.get("status"),
                 "baseCoin": it.get("baseCoin"),
                 "symbolType": it.get("symbolType"),  # "stock" — токенизированная акция (PLTR, MSFT, V, SNDK ...)
                 "maxLeverage": float(it["leverageFilter"]["maxLeverage"]),
+                "deliveryTime": int(delivery_time) if delivery_time else None,
             }
         cursor = res.get("nextPageCursor") or None
         if not cursor:
@@ -1078,14 +1080,18 @@ class MidcapScreener:
         if not instr:
             return 0
         drop: Dict[str, str] = {}
+        now_ms = int(time.time() * 1000)
         for sym in self.symbols:
             meta = instr.get(sym) or {}
             status = meta.get("status")
             sym_type = meta.get("symbolType") or ""
+            delivery_time = meta.get("deliveryTime")
             if status and status != "Trading":
                 drop[sym] = f"status={status}"
             elif sym_type in EXCLUDED_SYMBOL_TYPES:
                 drop[sym] = f"symbolType={sym_type}"
+            elif delivery_time and int(delivery_time) > now_ms:
+                drop[sym] = f"deliveryTime={delivery_time}"
         return self._drop_symbols(drop, "tradability")
 
     # -----------------------------------------------------------------------
