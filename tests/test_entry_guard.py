@@ -171,14 +171,12 @@ def test_entry_guard_defaults_disabled():
     bot.risk_day_reset_utc_hour = 0
     bot.risk_max_consecutive_stops = 0
     bot.risk_consecutive_stops = 0
-    # entry_min_vol_ratio и entry_max_signal_age_sec не существуют,
-    # если __init__ не вызывался (make_bot использует __new__)
-    has_evr = hasattr(bot, "entry_min_vol_ratio")
-    has_emas = hasattr(bot, "entry_max_signal_age_sec")
-    check("entry_min_vol_ratio отсутствует (make_bot не вызывает __init__)",
-          not has_evr, f"hasattr={has_evr}")
-    check("entry_max_signal_age_sec отсутствует (make_bot не вызывает __init__)",
-          not has_emas, f"hasattr={has_emas}")
+    # make_bot ставит entry-guard в 0: защита в фейках выключена.
+    check("entry_min_vol_ratio = 0 (дефолт фейка)",
+          bot.entry_min_vol_ratio == 0.0, f"got {bot.entry_min_vol_ratio}")
+    check("entry_max_signal_age_sec = 0 (дефолт фейка)",
+          bot.entry_max_signal_age_sec == 0,
+          f"got {bot.entry_max_signal_age_sec}")
 
 
 def main() -> int:

@@ -2,6 +2,7 @@
 
 Запуск:  python3 tests/test_exit_*.py   (код 0 = ок)
 """
+import json
 import os
 import sys
 import time
@@ -136,6 +137,9 @@ def make_bot(client=None, **kw):
     bot.exit_retry_delays = ()
     bot.exit_maker_enabled, bot.exit_maker_timeout_sec = True, 15.0
     bot.max_exit_slippage_pct, bot.exit_force_after_sec = 0.5, 180.0
+    bot.max_signal_age = 0  # по умолчанию выключен в фейках: сигналы «старые»
+    bot.entry_min_vol_ratio = 0.0  # entry-guard в фейках выключен
+    bot.entry_max_signal_age_sec = 0
     # Риск-гард: дефолты (защита выключена) — иначе старые тесты падают на
     # отсутствующих атрибутах в _update_risk_after_close.
     bot.risk_max_consecutive_stops = 0
@@ -153,12 +157,24 @@ def make_bot(client=None, **kw):
     bot._last_prices = {}
     bot.processed = set()
     bot.offset = 0
+    bot._offset_seeded = False
     bot.orphan_recheck_sec = 60.0
     bot._last_reconcile_at = None
     bot._positions_on_exchange = 0
     bot._orphans_total = 0
-    bot.state_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                  "_tmp_state.json")
+    bot.state_path = kw.get("state_path",
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "_tmp_state.json"))
+    # Offset берём из файла состояния (как _load_state): если файл есть,
+    # значит offset уже затравлен; если нет — бот начнёт с конца файла.
+    if os.path.exists(bot.state_path):
+        try:
+            with open(bot.state_path, encoding="utf-8") as f:
+                st = json.load(f)
+            bot.offset = int(st.get("offset") or 0)
+            bot._offset_seeded = True
+        except (OSError, ValueError):
+            pass
     for k, v in kw.items():
         setattr(bot, k, v)
     return bot

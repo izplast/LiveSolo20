@@ -1264,6 +1264,7 @@ class DcaBot:
         # ── Entry-guard ──────────────────────────────────────────────────
         self.entry_min_vol_ratio = float(entry_min_vol_ratio)
         self.entry_max_signal_age_sec = int(entry_max_signal_age_sec)
+        self._offset_seeded = False
         self._load_state()
 
     # ── состояние ─────────────────────────────────────────────────────────────
@@ -1284,8 +1285,9 @@ class DcaBot:
             self.risk_paused_until = int(rg.get("paused_until", 0))
             self.risk_daily_pnl_usdt = float(rg.get("daily_pnl_usdt", 0.0))
             self.risk_last_reset_date = str(rg.get("last_reset_date", ""))
+            self._offset_seeded = True  # offset загружен из файла состояния
         except (OSError, ValueError):
-            pass  # первый запуск
+            pass  # первый запуск — offset_seeded остаётся False
 
     def _save_state(self) -> None:
         state = {
@@ -1473,6 +1475,11 @@ class DcaBot:
             size = os.path.getsize(self.screener_path)
         except OSError:
             return
+        # При первом запуске (нет файла состояния) начинаем с конца файла,
+        # чтобы не обрабатывать старые сигналы как stale.
+        if not self._offset_seeded:
+            self.offset = size
+            self._offset_seeded = True
         if size < self.offset:
             self.offset = 0  # файл обрезан/пересоздан
         if size <= self.offset:
@@ -3529,7 +3536,7 @@ class DcaBot:
         Позиции, открытые старым кодом (без stop_armed), получают stopLoss
         сразу на старте, а не после первой докупки.
         """
-        for c in self.cycles.values():
+        for c in list(self.cycles.values()):
             if c.get("closed") or c.get("closing"):
                 continue
             if not c.get("stop_level") or _f(c.get("qty")) <= 0:
