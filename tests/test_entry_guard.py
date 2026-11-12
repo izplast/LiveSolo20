@@ -1,9 +1,13 @@
-"""Entry-guard: фильтр сигналов на входе (vol_ratio + возраст сигнала).
+"""Возраст сигнала на входе (единый параметр max_signal_age = 90 с).
 
 Правила:
-  * min_vol_ratio: сигнал с volume_ratio ниже порога → entry_blocked
-  * max_signal_age_sec: сигнал старше N секунд → entry_blocked
-  * Логирование: entry_blocked с причиной (low_vol_ratio / signal_stale)
+  * Возраст считается от ЗАКРЫТИЯ M1-свечи: sig.ts — время открытия,
+    сигнал пишется на закрытии, т.е. sig.ts + 60 с.
+  * Сигнал старше max_signal_age секунд отклоняется (reason=stale,
+    reject_reason=signal_stale) с полями signal_age_sec / max_age_sec.
+  * Отрицательный возраст (сигнал «из будущего» из-за рассинхрона часов)
+    не блокирует вход.
+  * Порога volume_ratio в боте больше нет — он живёт в скринере.
 
 Запуск:  python3 tests/test_entry_guard.py   (код 0 = ок)
 """
@@ -15,7 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import executor as E
-from exit_fake import make_bot, cyc, check
+from exit_fake import make_bot
 
 FAILS = 0
 
@@ -33,7 +37,7 @@ def _make_signal(symbol="TSTUSDT", side="Buy", price=100.0, ts_ms=None,
                  vol_ratio=2.0, natr=1.0, adx=30.0):
     if ts_ms is None:
         ts_ms = int(time.time() * 1000)
-    return {
+    sig = {
         "signal_id": f"{symbol}:1:{ts_ms}",
         "symbol": symbol,
         "side": side,
@@ -43,26 +47,16 @@ def _make_signal(symbol="TSTUSDT", side="Buy", price=100.0, ts_ms=None,
         "atr": natr,
         "diagnostics": {"natr": natr, "adx": adx, "di_spread": 40.0},
     }
+    return sig
 
 
-def _handle_signal(bot, sig):
-    """Вызываем _handle_signal напрямую с текущим временем."""
-    recv_ts = int(time.time() * 1000)
-    bot._handle_signal(sig, recv_ts)
-    return recv_ts
-
-
-def _setup_entry_guard_bot(p, min_vol_ratio=0.0, max_signal_age_sec=0):
-    """Создать бота с entry-guard и базовыми атрибутами."""
+def _setup_bot(max_age=90, p=None):
+    """Бот с заданным порогом возраста сигнала и базовыми атрибутами."""
+    p = p or E.DcaParams(entry_usdt=20.0, max_docups=1, multiplier=2.0,
+                         stop_pct=2.5, sl_atr_mult=0.0)
     bot = make_bot(p=p)
-    bot.max_signal_age = 300
-    bot.entry_min_vol_ratio = float(min_vol_ratio)
-    bot.entry_max_signal_age_sec = int(max_signal_age_sec)
+    bot.max_signal_age = int(max_age)
     bot.processed = set()
-    # bp.max_cycles (нужно для _handle_signal)
-    if not hasattr(bot.bp, "max_cycles"):
-        bot.bp.max_cycles = 3
-    # риск-гард атрибуты (нужны для _handle_signal)
     bot.risk_paused_until = 0
     bot.risk_max_daily_loss_usdt = 0.0
     bot.risk_daily_pnl_usdt = 0.0
@@ -70,122 +64,110 @@ def _setup_entry_guard_bot(p, min_vol_ratio=0.0, max_signal_age_sec=0):
     bot.risk_day_reset_utc_hour = 0
     bot.risk_max_consecutive_stops = 0
     bot.risk_consecutive_stops = 0
+    if not hasattr(bot.bp, "max_cycles"):
+        bot.bp.max_cycles = 3
     return bot
 
 
-def test_low_vol_ratio_blocked():
-    """Сигнал с vol_ratio < min_vol_ratio отклоняется."""
-    p = E.DcaParams(entry_usdt=20.0, max_docups=1, multiplier=2.0,
-                    stop_pct=2.5, sl_atr_mult=0.0)
-    bot = _setup_entry_guard_bot(p, min_vol_ratio=1.5, max_signal_age_sec=0)
-
-    sig = _make_signal(vol_ratio=0.61)  # ниже 1.5
-    recv_ts = _handle_signal(bot, sig)
-
-    sig_id = sig["signal_id"]
-    rejected = [kw for n, a, kw in bot.journal.rows
-                if n == "write" and a and a[0] == "signal_rejected"
-                and kw.get("signal_id") == sig_id
-                and kw.get("reason") == "entry_blocked"
-                and kw.get("reject_reason") == "low_vol_ratio"]
-    check("entry_blocked: low_vol_ratio", len(rejected) == 1, len(rejected))
-    if rejected:
-        check("vol_ratio в причинах",
-              rejected[0].get("vol_ratio") == 0.61,
-              f"got {rejected[0].get('vol_ratio')}")
+def _rejections(bot, sig_id):
+    return [kw for n, a, kw in bot.journal.rows
+            if n == "write" and a and a[0] == "signal_rejected"
+            and kw.get("signal_id") == sig_id]
 
 
-def test_vol_ratio_from_diagnostics():
-    """vol_ratio берётся из diagnostics, если нет на верхнем уровне."""
-    p = E.DcaParams(entry_usdt=20.0, max_docups=1, multiplier=2.0,
-                    stop_pct=2.5, sl_atr_mult=0.0)
-    bot = _setup_entry_guard_bot(p, min_vol_ratio=1.5, max_signal_age_sec=0)
+def test_fresh_signal_passes():
+    """Свежий сигнал проходит (возраст ~0 от закрытия свечи)."""
+    bot = _setup_bot(90)
+    # ts = now - 10 с (открытие) → закрытие 50 с в будущем? нет: закрытие = ts+60
+    # значит для свежей свечи берём ts = now - 65 с → возраст 5 с.
+    sig = _make_signal(ts_ms=int(time.time() * 1000) - 65 * 1000)
+    bot._handle_signal(sig, int(time.time() * 1000))
+    check("свежий сигнал не отклонён", _rejections(bot, sig["signal_id"]) == [])
+    check("сигнал помечен обработанным", sig["signal_id"] in bot.processed)
 
-    sig = _make_signal(vol_ratio=0.0)  # 0 на верхнем уровне
-    sig["volume_ratio"] = 0.0
-    sig["diagnostics"]["vol_ratio"] = 0.39  # ниже 1.5
-    recv_ts = _handle_signal(bot, sig)
 
-    sig_id = sig["signal_id"]
-    rejected = [kw for n, a, kw in bot.journal.rows
-                if n == "write" and a and a[0] == "signal_rejected"
-                and kw.get("signal_id") == sig_id
-                and kw.get("reason") == "entry_blocked"
-                and kw.get("reject_reason") == "low_vol_ratio"]
-    check("entry_blocked: low_vol_ratio из diagnostics", len(rejected) == 1,
-          len(rejected))
+def test_age_from_candle_close():
+    """sig.ts = now-120 с (открытие 2 мин назад) → от закрытия 60 с < 90 → ок."""
+    bot = _setup_bot(90)
+    sig = _make_signal(ts_ms=int(time.time() * 1000) - 120 * 1000)
+    bot._handle_signal(sig, int(time.time() * 1000))
+    check("возраст от закрытия свечи (60 с) проходит порог 90 с",
+          _rejections(bot, sig["signal_id"]) == [])
 
 
 def test_stale_signal_blocked():
-    """Сигнал старше max_signal_age_sec отклоняется."""
-    p = E.DcaParams(entry_usdt=20.0, max_docups=1, multiplier=2.0,
-                    stop_pct=2.5, sl_atr_mult=0.0)
-    bot = _setup_entry_guard_bot(p, min_vol_ratio=0.0, max_signal_age_sec=90)
-
-    # сигнал старше 90 сек но моложе 300 сек (с поправкой +60с на закрытие свечи)
-    old_ts = int(time.time() * 1000) - 200 * 1000  # 200 сек назад открытие → 140с после закрытия
-    sig = _make_signal(ts_ms=old_ts, vol_ratio=2.0)
-    recv_ts = int(time.time() * 1000)
-
-    # эмулируем вызов _handle_signal с этим recv_ts
-    bot._handle_signal(sig, recv_ts)
-
-    sig_id = sig["signal_id"]
-    rejected = [kw for n, a, kw in bot.journal.rows
-                if n == "write" and a and a[0] == "signal_rejected"
-                and kw.get("signal_id") == sig_id
-                and kw.get("reason") == "entry_blocked"
-                and kw.get("reject_reason") == "signal_stale"]
-    check("entry_blocked: signal_stale", len(rejected) == 1, len(rejected))
-
-
-def test_valid_signal_passes():
-    """Валидный сигнал (vol_ratio OK, не устарел) проходит фильтр."""
-    p = E.DcaParams(entry_usdt=20.0, max_docups=1, multiplier=2.0,
-                    stop_pct=2.5, sl_atr_mult=0.0)
-    bot = _setup_entry_guard_bot(p, min_vol_ratio=1.5, max_signal_age_sec=90)
-
-    sig = _make_signal(vol_ratio=2.0)
-    recv_ts = _handle_signal(bot, sig)
-
-    sig_id = sig["signal_id"]
-    rejected = [kw for n, a, kw in bot.journal.rows
-                if n == "write" and a and a[0] == "signal_rejected"
-                and kw.get("signal_id") == sig_id]
-    check("валидный сигнал не отклонён", len(rejected) == 0, len(rejected))
-    check("сигнал в processed", sig_id in bot.processed, sig_id in bot.processed)
+    """Сигнал старше порога отклоняется с reason=stale."""
+    bot = _setup_bot(90)
+    sig = _make_signal(ts_ms=int(time.time() * 1000) - 200 * 1000)
+    bot._handle_signal(sig, int(time.time() * 1000))
+    rej = _rejections(bot, sig["signal_id"])
+    check("сигнал открыт 200 с назад → отклонён", len(rej) == 1, len(rej))
+    if not rej:
+        return
+    kw = rej[0]
+    check("reason=stale", kw.get("reason") == "stale", f"got {kw.get('reason')}")
+    check("reject_reason=signal_stale",
+          kw.get("reject_reason") == "signal_stale",
+          f"got {kw.get('reject_reason')}")
+    check("max_age_sec=90", kw.get("max_age_sec") == 90,
+          f"got {kw.get('max_age_sec')}")
+    age = kw.get("signal_age_sec")
+    check("signal_age_sec ≈ 140 (200 − 60)", age is not None and 130 <= age <= 150,
+          f"got {age}")
+    check("сигнал помечен обработанным", sig["signal_id"] in bot.processed)
 
 
-def test_entry_guard_defaults_disabled():
-    """По умолчанию entry-guard выключен (все пороги 0)."""
-    p = E.DcaParams(entry_usdt=20.0, max_docups=1, multiplier=2.0,
-                    stop_pct=2.5, sl_atr_mult=0.0)
-    bot = make_bot(p=p)
-    bot.max_signal_age = 300
-    if not hasattr(bot.bp, "max_cycles"):
-        bot.bp.max_cycles = 3
-    bot.risk_paused_until = 0
-    bot.risk_max_daily_loss_usdt = 0.0
-    bot.risk_daily_pnl_usdt = 0.0
-    bot.risk_last_reset_date = ""
-    bot.risk_day_reset_utc_hour = 0
-    bot.risk_max_consecutive_stops = 0
-    bot.risk_consecutive_stops = 0
-    # make_bot ставит entry-guard в 0: защита в фейках выключена.
-    check("entry_min_vol_ratio = 0 (дефолт фейка)",
-          bot.entry_min_vol_ratio == 0.0, f"got {bot.entry_min_vol_ratio}")
-    check("entry_max_signal_age_sec = 0 (дефолт фейка)",
-          bot.entry_max_signal_age_sec == 0,
-          f"got {bot.entry_max_signal_age_sec}")
+def test_negative_age_not_blocked():
+    """sig.ts из будущего (рассинхрон часов) → вход не блокируется."""
+    bot = _setup_bot(90)
+    sig = _make_signal(ts_ms=int(time.time() * 1000) + 300 * 1000)
+    bot._handle_signal(sig, int(time.time() * 1000))
+    check("сигнал «из будущего» не отклонён",
+          _rejections(bot, sig["signal_id"]) == [])
+
+
+def test_age_threshold_can_be_disabled():
+    """max_signal_age = 0 — проверка возраста выключена."""
+    bot = _setup_bot(0)
+    sig = _make_signal(ts_ms=int(time.time() * 1000) - 3600 * 1000)
+    bot._handle_signal(sig, int(time.time() * 1000))
+    check("старый сигнал проходит при пороге 0",
+          _rejections(bot, sig["signal_id"]) == [])
+
+
+def test_no_vol_ratio_guard():
+    """В боте нет vol_ratio-фильтра (порог живёт в скринере)."""
+    bot = _setup_bot(90)
+    check("нет атрибута entry_min_vol_ratio",
+          not hasattr(bot, "entry_min_vol_ratio"))
+    check("нет атрибута entry_max_signal_age_sec",
+          not hasattr(bot, "entry_max_signal_age_sec"))
+    sig = _make_signal(vol_ratio=0.1)  # низкий vol_ratio
+    bot._handle_signal(sig, int(time.time() * 1000))
+    check("низкий vol_ratio не блокирует вход (фильтр в скринере)",
+          _rejections(bot, sig["signal_id"]) == [])
+
+
+def test_default_max_age_is_90():
+    """Дефолт конструктора и CLI-флага — 90 секунд (fallback)."""
+    import inspect
+    sig = inspect.signature(E.DcaBot.__init__)
+    check("дефолт max_signal_age = 90",
+          sig.parameters["max_signal_age"].default == 90,
+          f"got {sig.parameters['max_signal_age'].default}")
+    check("entry_guard-параметров в конструкторе нет",
+          "entry_min_vol_ratio" not in sig.parameters
+          and "entry_max_signal_age_sec" not in sig.parameters)
 
 
 def main() -> int:
-    global FAILS
-    test_low_vol_ratio_blocked()
-    test_vol_ratio_from_diagnostics()
+    test_fresh_signal_passes()
+    test_age_from_candle_close()
     test_stale_signal_blocked()
-    test_valid_signal_passes()
-    test_entry_guard_defaults_disabled()
+    test_negative_age_not_blocked()
+    test_age_threshold_can_be_disabled()
+    test_no_vol_ratio_guard()
+    test_default_max_age_is_90()
     if FAILS:
         print(f"\nFAILED: {FAILS}")
         return 1

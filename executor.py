@@ -63,7 +63,8 @@ requests), без ccxt. В live-режиме ордера идут на Testnet 
 4. Скринер должен работать и писать signal_sent/signal_dry_run в
    logs/screener-events.jsonl (ключ screener.journal_path). Бот догоняет
    журнал с конца (offset хранится в logs/bot-state.json) и пропускает
-   сигналы, старее --max-signal-age (по умолчанию 300 с = кулдаун скринера).
+   сигналы, у которых с закрытия M1-свечи прошло больше --max-signal-age
+   (по умолчанию 90 с).
 
 5. Paper-прогон без ордеров (проверка конвейера):
          python3 executor.py --once
@@ -167,6 +168,11 @@ _TRADABILITY_RETCODES = {
 # цифры из orderId/qty/цены дали бы ложную блокировку символа на 7 дней.
 _TRADABILITY_RETCODE_RE = re.compile(r"""retcode["']?\s*[:=]?\s*["']?(\d+)""",
                                      re.IGNORECASE)
+
+# Возраст сигнала считаем от закрытия свечи: sig.ts — время её ОТКРЫТИЯ,
+# сигнал пишется на закрытии, т.е. через 60 с для M1. Поэтому фактический
+# порог «от открытия» = max_signal_age + SIGNAL_BAR_AGE_MS.
+SIGNAL_BAR_AGE_MS = 60_000
 
 
 def denylist_if_untradable(symbol: str, exc: BaseException | str) -> str | None:
@@ -1208,7 +1214,7 @@ class DcaBot:
                  journal_path: str, state_path: str, screener_path: str,
                  trail_trigger_pct: float = 0.0, trail_step_pct: float = 0.0,
                  trailing_enabled: bool = True,
-                 max_signal_age: int = 300,
+                 max_signal_age: int = 90,
                  exit_maker_enabled: bool = True,
                  exit_maker_timeout_sec: float = 15.0,
                  max_exit_slippage_pct: float = 0.5,
@@ -1219,10 +1225,7 @@ class DcaBot:
                  risk_max_consecutive_stops: int = 0,
                  risk_pause_after_stops_min: int = 0,
                  risk_day_reset_utc_hour: int = 0,
-                 risk_max_daily_loss_usdt: float = 0.0,
-                 # Entry-guard: фильтр сигналов на входе.
-                 entry_min_vol_ratio: float = 0.0,
-                 entry_max_signal_age_sec: int = 0) -> None:
+                 risk_max_daily_loss_usdt: float = 0.0) -> None:
         self.p = p
         self.bp = bp
         self.client = client
@@ -1261,9 +1264,6 @@ class DcaBot:
         self.risk_paused_until: int = 0  # мс, 0 = не на паузе
         self.risk_daily_pnl_usdt: float = 0.0
         self.risk_last_reset_date: str = ""  # "YYYY-MM-DD"
-        # ── Entry-guard ──────────────────────────────────────────────────
-        self.entry_min_vol_ratio = float(entry_min_vol_ratio)
-        self.entry_max_signal_age_sec = int(entry_max_signal_age_sec)
         self._offset_seeded = False
         self._load_state()
 
@@ -1517,45 +1517,21 @@ class DcaBot:
             return
 
         if self.max_signal_age > 0:
-            sig_ts = int(sig.get("ts") or 0)
-            if sig_ts and recv_ts - sig_ts > self.max_signal_age * 1000:
-                self._reject(sig_id, "stale", symbol=symbol,
-                             age_ms=recv_ts - sig_ts)
-                return
-        # ── Entry-guard: волюм и возраст сигнала ──────────────────────────
-        # sig.ts — время открытия M1-свечи (как в скринере). Сигнал генерируется
-        # при закрытии свечи, т.е. через 60с после sig_ts. Возраст считаем от
-        # момента закрытия свечи, иначе лимит 90 с отсечёт почти все сигналы.
-        SIGNAL_BAR_AGE_MS = 60_000  # M1: от открытия до закрытия свечи
-        if self.entry_max_signal_age_sec > 0:
+            # Порог возраста: сигнал устарел, если с ЗАКРЫТИЯ его M1-свечи
+            # прошло больше max_signal_age секунд (sig.ts — время открытия,
+            # сигнал появляется на закрытии, т.е. sig.ts + 60 с).
             sig_ts = int(sig.get("ts") or 0)
             if sig_ts:
-                sig_close_ts = sig_ts + SIGNAL_BAR_AGE_MS
-                age_ms = recv_ts - sig_close_ts
-                if age_ms > self.entry_max_signal_age_sec * 1000:
-                    self._reject(sig_id, "entry_blocked", symbol=symbol,
+                age_ms = recv_ts - (sig_ts + SIGNAL_BAR_AGE_MS)
+                # Отрицательный возраст = рассинхрон часов (сигнал из будущего),
+                # не блокируем вход — только логгируем для отладки.
+                if age_ms > 0 and age_ms > self.max_signal_age * 1000:
+                    self._reject(sig_id, "stale", symbol=symbol,
                                  reject_reason="signal_stale",
                                  signal_age_sec=round(age_ms / 1000, 1),
                                  age_ms=age_ms,
-                                 max_age_sec=self.entry_max_signal_age_sec)
+                                 max_age_sec=self.max_signal_age)
                     return
-        vol_ratio = _f(sig.get("volume_ratio"))
-        if vol_ratio <= 0:
-            d = sig.get("diagnostics") or {}
-            vol_ratio = _f(d.get("vol_ratio"))
-        if self.entry_min_vol_ratio > 0:
-            if vol_ratio <= 0:
-                self._reject(sig_id, "entry_blocked", symbol=symbol,
-                             reject_reason="vol_ratio_missing",
-                             signal_age_sec=0.0)
-                return
-            if vol_ratio < self.entry_min_vol_ratio:
-                self._reject(sig_id, "entry_blocked", symbol=symbol,
-                             reject_reason="low_vol_ratio",
-                             vol_ratio=round(vol_ratio, 4),
-                             min_vol_ratio=self.entry_min_vol_ratio,
-                             signal_age_sec=0.0)
-                return
         # ── Риск-гард: пауза после стопов ─────────────────────────────────
         now_ms = int(time.time() * 1000)
         if self.risk_paused_until and now_ms < self.risk_paused_until:
@@ -3601,9 +3577,9 @@ def main(argv: list[str] | None = None) -> int:
                          "без флага — paper-режим, ордера симулируются")
     ap.add_argument("--once", action="store_true",
                     help="один такт (сверка + сигналы + мониторинг) и выход")
-    ap.add_argument("--max-signal-age", type=int, default=300,
-                    help="сигналы старее N секунд считаются устаревшими "
-                         "(0 — принимать любые; по умолчанию 300 = кулдаун)")
+    ap.add_argument("--max-signal-age", type=int, default=90,
+                    help="сигнал старше N секунд от закрытия свечи считается "
+                         "устаревшим (0 — принимать любые; по умолчанию 90)")
     ap.add_argument("--check-config", action="store_true",
                     help="проверить config.yml (все секции) и выйти")
     ap.add_argument("--self-test", action="store_true",
@@ -3632,7 +3608,6 @@ def main(argv: list[str] | None = None) -> int:
     sc_raw = bot_config.read_section(args.config, "screener")
     screener_path = str(sc_raw.get("journal_path") or "logs/screener-events.jsonl")
     rg_raw = bot_config.read_section(args.config, "risk_guard")
-    eg_raw = bot_config.read_section(args.config, "entry_guard")
 
     mode = "live" if args.live else "paper"
     if mode == "live" and (not bybit_cfg.api_key or not bybit_cfg.api_secret):
@@ -3683,8 +3658,6 @@ def main(argv: list[str] | None = None) -> int:
         risk_pause_after_stops_min=int(_f(rg_raw.get("pause_after_stops_min") or 0)),
         risk_day_reset_utc_hour=int(_f(rg_raw.get("day_reset_utc_hour") or 0)),
         risk_max_daily_loss_usdt=_f(rg_raw.get("max_daily_loss_usdt") or 0),
-        entry_min_vol_ratio=_f(eg_raw.get("min_vol_ratio") or 0),
-        entry_max_signal_age_sec=int(_f(eg_raw.get("max_signal_age_sec") or 0)),
     )
     try:
         if args.once:
