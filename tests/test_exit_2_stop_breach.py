@@ -23,12 +23,13 @@ closed = [kw for n, a, kw in bot.journal.rows if n == "cycle_closed"]
 check("journal cycle_closed/hard_sl",
       len(closed) == 1 and closed[0].get("exit_reason") == "hard_sl", closed)
 
-# --- прочая ошибка постановки при НЕпробитом стопе -> stop_arm_failed ---
+# --- прочая ошибка постановки при НЕпробитом стопе -> stop_rearm_failed + закрытие по рынку ---
 client2 = FakeClient()
 client2.mark = 100.5                  # стоп 97.5 не пробит
 
 
 def boom(symbol, stop_loss, trigger="MarkPrice"):
+    client2.calls.append({"trading_stop": stop_loss, "trigger": trigger})
     raise RuntimeError("Bybit retCode 34036")
 
 
@@ -37,12 +38,20 @@ bot2 = make_bot(client2)
 c2 = cyc(stop_level=97.5)
 bot2._sync_exchange_stop(c2)
 check("stop_armed остался False", not c2.get("stop_armed"))
+# 3 попытки set_trading_stop
+stops2 = [k for k in client2.calls if "trading_stop" in k]
+check("3 попытки set_trading_stop", len(stops2) == 3, len(stops2))
+# stop_rearm_failed в журнале
 fails = [kw for n, a, kw in bot2.journal.rows
-         if n == "write" and a and a[0] == "stop_arm_failed"]
-check("journal stop_arm_failed", len(fails) == 1, fails)
+         if n == "write" and a and a[0] == "stop_rearm_failed"]
+check("journal stop_rearm_failed", len(fails) == 1, fails)
+# цикл закрыт как hard_sl (рыночное закрытие после неудачи реarme)
+check("цикл закрыт как hard_sl",
+      c2.get("closed") is True and c2.get("pnl") is not None, c2.get("pnl"))
+# маркет-ордер был (рыночное закрытие)
 mkts2 = [k for k in client2.calls
          if isinstance(k, dict) and k.get("order_type") == "Market"]
-check("маркета не было", mkts2 == [], mkts2)
+check("маркет-ордер есть (рыночное закрытие)", len(mkts2) >= 1, mkts2)
 
 # --- slTriggerBy передаётся явно ---
 client3 = FakeClient()

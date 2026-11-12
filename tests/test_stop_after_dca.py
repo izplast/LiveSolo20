@@ -18,6 +18,7 @@ import executor as E
 class RespClient(FakeClient):
     def set_trading_stop(self, symbol, stop_loss, trigger="MarkPrice"):
         self.calls.append({"trading_stop": stop_loss, "trigger": trigger})
+        self.stop_loss = stop_loss if stop_loss and stop_loss != "0" else None
         return {"retCode": 0, "result": {"stopLoss": stop_loss}}
 
 
@@ -63,10 +64,13 @@ check("журнал: old/new уровни",
 
 armed = [kw for n, a, kw in bot.journal.rows
          if n == "write" and a and a[0] == "stop_armed"]
-check("stop_armed дважды (вход + подтяжка)", len(armed) == 2, len(armed))
+rearmed = [kw for n, a, kw in bot.journal.rows
+           if n == "write" and a and a[0] == "stop_rearmed"]
+check("stop_armed один раз (вход)", len(armed) == 1, len(armed))
+check("stop_rearmed один раз (после DCA)", len(rearmed) == 1, len(rearmed))
 check("на бирже новый stopLoss",
-      armed and round(float(armed[-1].get("stop_price")), 2) == expected,
-      armed[-1] if armed else None)
+      rearmed and round(float(rearmed[-1].get("stop_price")), 2) == expected,
+      rearmed[-1] if rearmed else None)
 
 risk_new = (c["avg_entry"] - c["stop_level"]) * c["qty"]
 risk_old = (c["avg_entry"] - before) * c["qty"]

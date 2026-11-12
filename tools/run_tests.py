@@ -111,6 +111,14 @@ def discover_tests(ref_dir: str) -> list[str]:
     return sorted(glob.glob(os.path.join(ref_dir, "test_*.py")))
 
 
+def discover_project_tests() -> list[str]:
+    """Список автотестов проекта (tests/test_*.py) в алфавитном порядке."""
+    tests_dir = os.path.join(_REPO_ROOT, "tests")
+    if not os.path.isdir(tests_dir):
+        return []
+    return sorted(glob.glob(os.path.join(tests_dir, "test_*.py")))
+
+
 def run_test_file(path: str, timeout: int = 600) -> dict[str, Any]:
     """Запускает один автотест subprocess-ом, возвращает результат."""
     try:
@@ -134,9 +142,16 @@ def parse_test_totals(output: str) -> tuple[int | None, int | None]:
 
 
 def unit_section(ref_dir: str, timeout: int = 600) -> list[dict[str, Any]]:
-    """Прогоняет все reference/test_*.py и возвращает результаты."""
+    """Прогоняет все reference/test_*.py и tests/test_*.py и возвращает результаты."""
     results = []
     for path in discover_tests(ref_dir):
+        res = run_test_file(path, timeout)
+        ok, fail = parse_test_totals(res["output"])
+        res["ok"], res["fail"] = ok, fail
+        res["passed"] = res["rc"] == 0
+        results.append(res)
+    # Также прогоняем тесты проекта (tests/test_*.py) — фаза «юнит».
+    for path in discover_project_tests():
         res = run_test_file(path, timeout)
         ok, fail = parse_test_totals(res["output"])
         res["ok"], res["fail"] = ok, fail

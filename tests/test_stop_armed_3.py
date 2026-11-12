@@ -12,6 +12,7 @@ import executor as E
 class RespClient(FakeClient):
     def set_trading_stop(self, symbol, stop_loss, trigger="MarkPrice"):
         self.calls.append({"trading_stop": stop_loss, "trigger": trigger})
+        self.stop_loss = stop_loss if stop_loss and stop_loss != "0" else None
         return {"retCode": 0, "result": {"stopLoss": stop_loss}}
 
 

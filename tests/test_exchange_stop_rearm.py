@@ -57,7 +57,11 @@ class StopVerifyClient(FakeClient):
 
     def get_position(self, symbol):
         pos = super().get_position(symbol)
-        if not self.verify_fail:
+        if self.verify_fail:
+            # При неудаче верификации позиция на бирже не имеет стопа.
+            pos["stopLoss"] = "0"
+            pos.pop("stopLossTrigger", None)
+        else:
             pos["stopLoss"] = self.stop_loss
             pos["stopLossTrigger"] = self.stop_trigger
         return pos

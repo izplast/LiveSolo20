@@ -26,6 +26,7 @@ class FakeClient:
         self.pnl = []
         self.book = {"bids": [[99.9, 10]], "asks": [[100.1, 10]]}
         self.executions = []
+        self.stop_loss = None  # устанавливается set_trading_stop
         self.instruments_info = {
             "symbol": "TSTUSDT",
             "lotSizeFilter": {"qtyStep": "0.1", "minOrderQty": "0.1",
@@ -78,13 +79,15 @@ class FakeClient:
 
     def get_position(self, symbol):
         return {"symbol": symbol, "size": str(self.pos_qty),
-                "side": self.pos_side, "avgPrice": str(self.mark)}
+                "side": self.pos_side, "avgPrice": str(self.mark),
+                "stopLoss": str(self.stop_loss) if self.stop_loss else "0"}
 
     def all_positions(self, settle_coin="USDT", limit=200):
         if self.pos_qty <= 0:
             return []
         return [{"symbol": self.pos_symbol, "size": str(self.pos_qty),
-                 "side": self.pos_side, "avgPrice": str(self.mark)}]
+                 "side": self.pos_side, "avgPrice": str(self.mark),
+                 "stopLoss": str(self.stop_loss) if self.stop_loss else "0"}]
 
     def closed_pnl(self, symbol, limit=20):
         return list(self.pnl)
@@ -98,6 +101,7 @@ class FakeClient:
 
     def set_trading_stop(self, symbol, stop_loss, trigger="MarkPrice"):
         self.calls.append({"trading_stop": stop_loss, "trigger": trigger})
+        self.stop_loss = stop_loss if stop_loss and stop_loss != "0" else None
         return {}
 
     def closed_executions(self, symbol, since_ms):
@@ -132,6 +136,18 @@ def make_bot(client=None, **kw):
     bot.exit_retry_delays = ()
     bot.exit_maker_enabled, bot.exit_maker_timeout_sec = True, 15.0
     bot.max_exit_slippage_pct, bot.exit_force_after_sec = 0.5, 180.0
+    # Риск-гард: дефолты (защита выключена) — иначе старые тесты падают на
+    # отсутствующих атрибутах в _update_risk_after_close.
+    bot.risk_max_consecutive_stops = 0
+    bot.risk_pause_after_stops_min = 0
+    bot.risk_day_reset_utc_hour = 0
+    bot.risk_max_daily_loss_usdt = 0.0
+    bot.risk_consecutive_stops = 0
+    bot.risk_paused_until = 0
+    bot.risk_daily_pnl_usdt = 0.0
+    bot.risk_last_reset_date = ""
+    if not hasattr(bot.bp, "max_cycles"):
+        bot.bp.max_cycles = 3
     bot.cycles = {}
     bot._instruments = {}
     bot._last_prices = {}
