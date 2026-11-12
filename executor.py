@@ -270,7 +270,7 @@ class BybitConfig:
     api_secret: str = ""
     testnet: bool = True
     demo: bool = False
-    recv_window_ms: int = 5000
+    recv_window_ms: int = 10000
 
     @property
     def base_url(self) -> str:
@@ -354,6 +354,8 @@ class BybitClient:
     def __init__(self, cfg: BybitConfig):
         self.cfg = cfg
         self.base = cfg.base_url
+        self.time_offset_ms = 0      # серверное время − локальное, мс
+        self._last_sync_ms = 0       # когда последний раз синхронизировали
         self.caller = ResilientCaller(
             backoff=ExponentialBackoff(base=0.4, factor=2.0, max_delay=8.0,
                                        jitter=0.2),
@@ -365,6 +367,21 @@ class BybitClient:
         msg = f"{ts}{self.cfg.api_key}{self.cfg.recv_window_ms}{payload}"
         return hmac.new(self.cfg.api_secret.encode("utf-8"), msg.encode("utf-8"),
                         hashlib.sha256).hexdigest()
+
+    def sync_time(self) -> int:
+        """Синхронизировать локальные часы с сервером Bybit.
+
+        Вызывает /v5/market/time, вычисляет offset = server_time − local_time
+        и сохраняет его. Последующие подписанные запросы используют
+        local_time + offset в заголовке X-BAPI-TIMESTAMP.
+        """
+        server_ts = self.server_time()
+        local_ts = int(time.time() * 1000)
+        self.time_offset_ms = server_ts - local_ts
+        self._last_sync_ms = local_ts
+        logger.info("время синхронизировано: offset=%d мс",
+                    self.time_offset_ms)
+        return self.time_offset_ms
 
     def _headers(self, ts: int, sig: str) -> dict[str, str]:
         return {
@@ -385,6 +402,12 @@ class BybitClient:
         rc = data.get("retCode", -1)
         if rc == 0:
             return data.get("result") or {}
+        if rc == 10002:
+            # Рассинхрон времени (timestamp вне recv_window):
+            # пересинхронизируем часы и поднимем исключение для ретрая.
+            logger.warning("retCode 10002: рассинхрон времени, "
+                           "пересинхронизация с сервером Bybit")
+            self.sync_time()
         raise BybitApiError(rc, str(data.get("retMsg", "")),
                             retryable=rc in _RETRYABLE_CODES)
 
@@ -418,7 +441,7 @@ class BybitClient:
         qs = urllib.parse.urlencode(sorted(params.items()))
 
         def fn():
-            ts = int(time.time() * 1000)
+            ts = int(time.time() * 1000) + self.time_offset_ms
             r = requests.get(self.base + path + "?" + qs, timeout=(3, 7),
                              headers=self._headers(ts, self._sign(ts, qs)))
             return self._check(r)
@@ -428,7 +451,7 @@ class BybitClient:
         data = json.dumps(body, separators=(",", ":"))
 
         def fn():
-            ts = int(time.time() * 1000)
+            ts = int(time.time() * 1000) + self.time_offset_ms
             r = requests.post(self.base + path, data=data, timeout=(3, 7),
                               headers=self._headers(ts, self._sign(ts, data)))
             return self._check(r)
@@ -1382,6 +1405,7 @@ class DcaBot:
         # выдавал >2 с), сопровождение циклов — реже (monitor_interval_sec).
         next_signal_poll = 0.0
         next_monitor = 0.0
+        next_time_sync = 0.0
         while True:
             try:
                 now = time.monotonic()
@@ -1399,6 +1423,9 @@ class DcaBot:
                     if now - last_hb >= self.bp.heartbeat_sec:
                         last_hb = now
                         self._log_heartbeat(now)
+                if now >= next_time_sync:
+                    self.client.sync_time()
+                    next_time_sync = now + 600.0  # пересинхронизация раз в 10 мин
                 time.sleep(0.05)
             except KeyboardInterrupt:
                 logger.info("остановка по Ctrl+C")
@@ -3598,9 +3625,9 @@ def main(argv: list[str] | None = None) -> int:
         bybit_cfg, fee_rate=p.fee_rate, feed=feed)
 
     try:
-        st = client.server_time()
-        skew = abs(int(st) - int(time.time() * 1000))
-        logger.info("часы: Testnet − local = %d мс", int(st) - int(time.time() * 1000))
+        offset = client.sync_time()
+        skew = abs(offset)
+        logger.info("часы: Testnet − local = %d мс", offset)
         if skew > bp.max_clock_skew_ms and not args.force:
             logger.error("расхождение часов с Testnet %d мс > лимита %d мс "
                          "(FR-032): старт запрещён", skew, bp.max_clock_skew_ms)
