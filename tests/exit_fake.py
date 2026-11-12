@@ -138,11 +138,10 @@ def make_bot(client=None, **kw):
     bot.exit_maker_enabled, bot.exit_maker_timeout_sec = True, 15.0
     bot.max_exit_slippage_pct, bot.exit_force_after_sec = 0.5, 180.0
     bot.max_signal_age = 0  # по умолчанию выключен в фейках: сигналы «старые»
+    bot.max_signal_age_per_source = {}  # пороги по источникам выключены
     bot.max_cycles_per_source = {}  # лимиты по источникам выключены
     bot._known_sources = set(E.DEFAULT_MAX_CYCLES_PER_SOURCE)
     bot._unknown_sources_logged = set()
-    # Риск-гард: дефолты (защита выключена) — иначе старые тесты падают на
-    # отсутствующих атрибутах в _update_risk_after_close.
     bot.risk_max_consecutive_stops = 0
     bot.risk_pause_after_stops_min = 0
     bot.risk_day_reset_utc_hour = 0
@@ -151,8 +150,6 @@ def make_bot(client=None, **kw):
     bot.risk_paused_until = 0
     bot.risk_daily_pnl_usdt = 0.0
     bot.risk_last_reset_date = ""
-    if not hasattr(bot.bp, "max_cycles"):
-        bot.bp.max_cycles = 3
     bot.cycles = {}
     bot._instruments = {}
     bot._last_prices = {}
@@ -166,7 +163,9 @@ def make_bot(client=None, **kw):
     bot.state_path = kw.get("state_path",
                             os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                          "_tmp_state.json"))
-    # Offset берём из файла состояния (как _load_state): если файл есть,
+    if not hasattr(bot.bp, "max_cycles"):
+        bot.bp.max_cycles = 3
+    # Offset берём из файла состояния (как в _load_state): если файл есть,
     # значит offset уже затравлен; если нет — бот начнёт с конца файла.
     if os.path.exists(bot.state_path):
         try:

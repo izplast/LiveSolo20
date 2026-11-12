@@ -34,11 +34,11 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 
 
 def _make_signal(symbol="TSTUSDT", side="Buy", price=100.0, ts_ms=None,
-                 vol_ratio=2.0, natr=1.0, adx=30.0):
+                 vol_ratio=2.0, natr=1.0, adx=30.0, tag="1", source=None):
     if ts_ms is None:
         ts_ms = int(time.time() * 1000)
     sig = {
-        "signal_id": f"{symbol}:1:{ts_ms}",
+        "signal_id": f"{symbol}:{tag}:{ts_ms}",
         "symbol": symbol,
         "side": side,
         "price": price,
@@ -47,15 +47,18 @@ def _make_signal(symbol="TSTUSDT", side="Buy", price=100.0, ts_ms=None,
         "atr": natr,
         "diagnostics": {"natr": natr, "adx": adx, "di_spread": 40.0},
     }
+    if source is not None:
+        sig["source"] = source
     return sig
 
 
-def _setup_bot(max_age=90, p=None):
+def _setup_bot(max_age=90, p=None, per_source=None):
     """Бот с заданным порогом возраста сигнала и базовыми атрибутами."""
     p = p or E.DcaParams(entry_usdt=20.0, max_docups=1, multiplier=2.0,
                          stop_pct=2.5, sl_atr_mult=0.0)
     bot = make_bot(p=p)
     bot.max_signal_age = int(max_age)
+    bot.max_signal_age_per_source = dict(per_source or {})
     bot.processed = set()
     bot.risk_paused_until = 0
     bot.risk_max_daily_loss_usdt = 0.0
@@ -135,6 +138,63 @@ def test_age_threshold_can_be_disabled():
           _rejections(bot, sig["signal_id"]) == [])
 
 
+def test_per_source_age_dmi5_is_longer():
+    """dmi5: порог 300 с (открытие −200 с → возраст 140 с) проходит, а по
+    midcap-порогу 90 с тот же сигнал был бы отклонён."""
+    per = {"midcap": 90, "dmi5": 300}
+    ts = int(time.time() * 1000) - 200 * 1000
+
+    bot_dmi = _setup_bot(90, per_source=per)
+    sig_dmi = _make_signal(ts_ms=ts, tag="dmi5", source="dmi5")
+    bot_dmi._handle_signal(sig_dmi, int(time.time() * 1000))
+    check("dmi5 с возрастом 140 с проходит порог 300 с",
+          _rejections(bot_dmi, sig_dmi["signal_id"]) == [])
+
+    bot_mid = _setup_bot(90, per_source=per)
+    sig_mid = _make_signal(ts_ms=ts, tag="1")
+    bot_mid._handle_signal(sig_mid, int(time.time() * 1000))
+    rej = _rejections(bot_mid, sig_mid["signal_id"])
+    check("midcap с тем же возрастом режется порогом 90 с",
+          len(rej) == 1, len(rej))
+    if rej:
+        check("в отказе max_age_sec=90 (порог источника)",
+              rej[0].get("max_age_sec") == 90, f"got {rej[0].get('max_age_sec')}")
+        check("в отказе source=midcap", rej[0].get("source") == "midcap",
+              f"got {rej[0].get('source')}")
+
+
+def test_per_source_age_dmi5_stale_beyond_300():
+    """dmi5 старше 300 с от закрытия отклоняется, max_age_sec в отказе = 300."""
+    per = {"midcap": 90, "dmi5": 300}
+    bot = _setup_bot(90, per_source=per)
+    sig = _make_signal(ts_ms=int(time.time() * 1000) - 400 * 1000,
+                       tag="dmi5", source="dmi5")
+    bot._handle_signal(sig, int(time.time() * 1000))
+    rej = _rejections(bot, sig["signal_id"])
+    check("dmi5 возрастом 340 с отклонён", len(rej) == 1, len(rej))
+    if rej:
+        check("max_age_sec=300", rej[0].get("max_age_sec") == 300,
+              f"got {rej[0].get('max_age_sec')}")
+        check("signal_age_sec ≈ 340",
+              340 - 10 <= (rej[0].get("signal_age_sec") or 0) <= 350,
+              f"got {rej[0].get('signal_age_sec')}")
+
+
+def test_unknown_source_uses_fallback_age():
+    """Для источника вне карты действует fallback max_signal_age."""
+    bot = _setup_bot(90, per_source={"midcap": 90, "dmi5": 300})
+    bot.max_signal_age = 90
+    sig = _make_signal(ts_ms=int(time.time() * 1000) - 200 * 1000,
+                       tag="weird9")
+    bot._handle_signal(sig, int(time.time() * 1000))
+    rej = _rejections(bot, sig["signal_id"])
+    check("неизвестный источник режется fallback-порогом", len(rej) == 1,
+          len(rej))
+    if rej:
+        check("max_age_sec=90 (fallback)", rej[0].get("max_age_sec") == 90,
+              f"got {rej[0].get('max_age_sec')}")
+
+
 def test_no_vol_ratio_guard():
     """В боте нет vol_ratio-фильтра (порог живёт в скринере)."""
     bot = _setup_bot(90)
@@ -155,6 +215,10 @@ def test_default_max_age_is_90():
     check("дефолт max_signal_age = 90",
           sig.parameters["max_signal_age"].default == 90,
           f"got {sig.parameters['max_signal_age'].default}")
+    check("дефолты по источникам midcap 90 / dmi5 300",
+          E.DEFAULT_SIGNAL_MAX_AGE_PER_SOURCE
+          == {"midcap": 90, "dmi5": 300},
+          E.DEFAULT_SIGNAL_MAX_AGE_PER_SOURCE)
     check("entry_guard-параметров в конструкторе нет",
           "entry_min_vol_ratio" not in sig.parameters
           and "entry_max_signal_age_sec" not in sig.parameters)
@@ -166,6 +230,9 @@ def main() -> int:
     test_stale_signal_blocked()
     test_negative_age_not_blocked()
     test_age_threshold_can_be_disabled()
+    test_per_source_age_dmi5_is_longer()
+    test_per_source_age_dmi5_stale_beyond_300()
+    test_unknown_source_uses_fallback_age()
     test_no_vol_ratio_guard()
     test_default_max_age_is_90()
     if FAILS:

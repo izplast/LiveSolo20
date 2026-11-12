@@ -63,8 +63,9 @@ requests), без ccxt. В live-режиме ордера идут на Testnet 
 4. Скринер должен работать и писать signal_sent/signal_dry_run в
    logs/screener-events.jsonl (ключ screener.journal_path). Бот догоняет
    журнал с конца (offset хранится в logs/bot-state.json) и пропускает
-   сигналы, у которых с закрытия M1-свечи прошло больше --max-signal-age
-   (по умолчанию 90 с).
+   сигналы, у которых с закрытия M1-свечи прошло больше порога из
+   bot.max_signal_age_per_source (midcap 90 с, dmi5 300 с; fallback —
+   bot.max_signal_age_sec или --max-signal-age).
 
 5. Paper-прогон без ордеров (проверка конвейера):
          python3 executor.py --once
@@ -188,10 +189,14 @@ _SOURCE_ALIASES = {
 DEFAULT_MAX_CYCLES_PER_SOURCE = {"midcap": 1, "dmi5": 2}
 # Источники, которые бот умеет различать, даже если лимит для них не задан.
 _KNOWN_SOURCES = frozenset(DEFAULT_MAX_CYCLES_PER_SOURCE)
+# Порог возраста сигнала по источникам (секунд от закрытия свечи).
+# dmi5 тикает 2–4 мин по 451 символу, поэтому 90 с отсекало бы почти всё.
+DEFAULT_SIGNAL_MAX_AGE_PER_SOURCE = {"midcap": 90, "dmi5": 300}
+
 
 
 def signal_source_raw(sig: dict) -> str:
-    """Сырое значение источника: поле source, иначе тег signal_id, иначе """""
+    """Сырое значение источника: поле source, иначе тег signal_id, иначе ""."""
     src = str(sig.get("source") or "").strip()
     if not src:
         parts = str(sig.get("signal_id") or "").split(":")
@@ -451,7 +456,8 @@ class BybitClient:
         """Единая точка ретраев: tenacity (логирование) + ResilientCaller (breaker)."""
         # tenacity снаружи — логирует каждую паузу перед повтором
         def _inner():
-            return self.caller.call(fn, retryable=_bybit_retryable, max_attempts=max_attempts)  # type: ignore
+            return self.caller.call(fn, retryable=_bybit_retryable,
+                                    max_attempts=max_attempts)  # type: ignore
 
         if HAS_TENACITY:
             # tenacity ретраит только retryable исключения — остальные сразу всплывают
@@ -1152,6 +1158,11 @@ class InstrumentInfo:
     max_leverage: float
     max_order_qty: float
     max_notional: float
+    # Делистинг: Bybit отдаёт status (Trading/Delisted/Settling/…) и
+    # deliveryTime (мс; для перпетуалов — пусто, для срочных/делистингуемых
+    # инструментов — дата поставки).
+    status: str = ""
+    delivery_time: int | None = None
 
     def anomaly_reason(self, price: float, entry_usdt: float) -> str | None:
         """Жёсткая валидация min_qty/qty_step относительно текущей цены.
@@ -1212,6 +1223,7 @@ def _parse_instrument(row: dict) -> InstrumentInfo | None:
     lot = row.get("lotSizeFilter") or {}
     prc = row.get("priceFilter") or {}
     lev = row.get("leverageFilter") or {}
+    raw_delivery = row.get("deliveryTime")
     try:
         info = InstrumentInfo(
             symbol=str(row.get("symbol", "")),
@@ -1221,6 +1233,8 @@ def _parse_instrument(row: dict) -> InstrumentInfo | None:
             max_leverage=_f(lev.get("maxLeverage") or 0),
             max_order_qty=_f(lot.get("maxOrderQty") or 0),
             max_notional=_f(lot.get("maxNotionalValue") or 0),
+            status=str(row.get("status") or ""),
+            delivery_time=int(raw_delivery) if raw_delivery else None,
         )
         # Базовая валидация шагов: биржа не должна отдавать 0/отрицательные шаги
         if info.qty_step <= 0 or info.tick_size <= 0:
@@ -1245,6 +1259,9 @@ class DcaBot:
                  trail_trigger_pct: float = 0.0, trail_step_pct: float = 0.0,
                  trailing_enabled: bool = True,
                  max_signal_age: int = 90,
+                 # Порог возраста по источникам ({"midcap": 90, "dmi5": 300});
+                 # max_signal_age — fallback для остальных/неизвестных.
+                 max_signal_age_per_source: dict[str, int] | None = None,
                  exit_maker_enabled: bool = True,
                  exit_maker_timeout_sec: float = 15.0,
                  max_exit_slippage_pct: float = 0.5,
@@ -1272,6 +1289,15 @@ class DcaBot:
         self.trail_step = trail_step_pct if self.trailing_enabled else 0.0
         self.exit_retry_delays = (1.0, 2.0, 4.0)
         self.max_signal_age = max_signal_age
+        self.max_signal_age_per_source: dict[str, int] = {
+            str(k): int(v) for k, v in (max_signal_age_per_source or {}).items()
+            if _f(v) >= 0}
+        # Лимиты по источникам: только положительные значения.
+        self.max_cycles_per_source: dict[str, int] = {
+            str(k): int(v) for k, v in (max_cycles_per_source or {}).items()
+            if _f(v) > 0}
+        self._unknown_sources_logged: set[str] = set()
+        self._known_sources = _KNOWN_SOURCES | set(self.max_cycles_per_source)
         # ── защита от проскальзывания на выходах (SC-004: p95 close до 10%) ──
         self.exit_maker_enabled = bool(exit_maker_enabled)
         self.exit_maker_timeout_sec = max(0.0, _f(exit_maker_timeout_sec))
@@ -1297,12 +1323,6 @@ class DcaBot:
         self.risk_paused_until: int = 0  # мс, 0 = не на паузе
         self.risk_daily_pnl_usdt: float = 0.0
         self.risk_last_reset_date: str = ""  # "YYYY-MM-DD"
-        # Лимиты по источникам: только положительные значения.
-        self.max_cycles_per_source: dict[str, int] = {
-            str(k): int(v) for k, v in (max_cycles_per_source or {}).items()
-            if _f(v) > 0}
-        self._unknown_sources_logged: set[str] = set()
-        self._known_sources = _KNOWN_SOURCES | set(self.max_cycles_per_source)
         self._offset_seeded = False
         self._load_state()
 
@@ -1555,21 +1575,32 @@ class DcaBot:
         if not sig_id or not symbol or side not in ("Buy", "Sell"):
             return
 
-        if self.max_signal_age > 0:
+        # Источник нужен до всех проверок: по нему выбираются и порог возраста,
+        # и квота циклов.
+        source, source_raw = self._classify_source(sig)
+        if source == "unknown":
+            # Неизвестный источник не имеет своей квоты: он живёт только в
+            # общем потолке max_cycles. Пишем отдельную причину в журнал,
+            # чтобы такие сигналы не растворялись среди обычных limit.
+            self._note_unknown_source(source_raw)
+
+        max_age = self._max_age_for(source)
+        if max_age > 0:
             # Порог возраста: сигнал устарел, если с ЗАКРЫТИЯ его M1-свечи
-            # прошло больше max_signal_age секунд (sig.ts — время открытия,
-            # сигнал появляется на закрытии, т.е. sig.ts + 60 с).
+            # прошло больше max_age секунд (sig.ts — время открытия, сигнал
+            # появляется на закрытии, т.е. sig.ts + 60 с).
             sig_ts = int(sig.get("ts") or 0)
             if sig_ts:
                 age_ms = recv_ts - (sig_ts + SIGNAL_BAR_AGE_MS)
                 # Отрицательный возраст = рассинхрон часов (сигнал из будущего),
                 # не блокируем вход — только логгируем для отладки.
-                if age_ms > 0 and age_ms > self.max_signal_age * 1000:
+                if age_ms > 0 and age_ms > max_age * 1000:
                     self._reject(sig_id, "stale", symbol=symbol,
                                  reject_reason="signal_stale",
                                  signal_age_sec=round(age_ms / 1000, 1),
                                  age_ms=age_ms,
-                                 max_age_sec=self.max_signal_age)
+                                 max_age_sec=max_age,
+                                 source=source)
                     return
         # ── Риск-гард: пауза после стопов ─────────────────────────────────
         now_ms = int(time.time() * 1000)
@@ -1598,12 +1629,6 @@ class DcaBot:
                          reason_detail="по символу уже открыт цикл")
             return
         open_n = sum(1 for c in self.cycles.values() if not c.get("closed"))
-        source, source_raw = self._classify_source(sig)
-        if source == "unknown":
-            # Неизвестный источник не имеет своей квоты: он живёт только в
-            # общем потолке max_cycles. Пишем отдельную причину в журнал,
-            # чтобы такие сигналы не растворялись среди обычных limit.
-            self._note_unknown_source(source_raw)
         if open_n >= self.bp.max_cycles:
             if source == "unknown":
                 detail = (f"источник не распознан ({source_raw or '<пусто>'}), "
@@ -1632,6 +1657,14 @@ class DcaBot:
                              source_raw=source_raw,
                              open_cycles=open_src, max_cycles=src_limit)
                 return
+        # ── Делистинг: та же проверка, что в скринере, но перед входом ──
+        delist = self._delisting_reason(symbol)
+        if delist:
+            self._reject(sig_id, "exchange_limits", symbol=symbol,
+                         reject_reason="delisting",
+                         reason_detail=f"символ снят с торгов ({delist})",
+                         source=source)
+            return
         notional = planned_ladder_notional(self.p)
         if self.p.max_notional_usdt and notional > self.p.max_notional_usdt:
             self._reject(sig_id, "exchange_limits", symbol=symbol,
@@ -1682,6 +1715,16 @@ class DcaBot:
                            reason=reason, **extra)
         logger.info("сигнал %s отклонён: %s%s", sig_id, reason,
                     f" ({extra.get('reason_detail')})" if extra.get("reason_detail") else "")
+
+    def _max_age_for(self, source: str) -> int:
+        """Порог возраста сигнала для источника, секунд (0 — не проверять).
+
+        Нет записи для источника → fallback self.max_signal_age.
+        """
+        v = self.max_signal_age_per_source.get(source)
+        if v is not None:
+            return int(v)
+        return int(self.max_signal_age or 0)
 
     def _classify_source(self, sig: dict) -> tuple[str, str]:
         """(нормализованный источник, сырое значение).
@@ -1737,6 +1780,24 @@ class DcaBot:
                     return p
         except Exception as e:
             logger.warning("нет тикера %s: %s", symbol, e)
+        return None
+
+    def _delisting_reason(self, symbol: str) -> str | None:
+        """Причина, по которой символ уже не торгуется (делистинг/поставка).
+
+        Дублирует проверку скринера (live_screener_midcap.refresh_tradability)
+        на стороне бота: пул скринера обновляется раз в 30 мин, а сигнал может
+        прийти по символу, который уже снят с торгов. Работает для всех
+        источников — проверка стоит перед открытием цикла.
+        Возвращает None, если метаданных нет или символ в порядке.
+        """
+        info = self._instrument(symbol)
+        if info is None:
+            return None  # нет данных — решает биржа (её отказ уйдёт в denylist)
+        if info.status and info.status != "Trading":
+            return f"status={info.status}"
+        if info.delivery_time and int(info.delivery_time) > int(time.time() * 1000):
+            return f"deliveryTime={info.delivery_time}"
         return None
 
     def _instrument(self, symbol: str) -> InstrumentInfo | None:
@@ -3680,9 +3741,10 @@ def main(argv: list[str] | None = None) -> int:
                          "без флага — paper-режим, ордера симулируются")
     ap.add_argument("--once", action="store_true",
                     help="один такт (сверка + сигналы + мониторинг) и выход")
-    ap.add_argument("--max-signal-age", type=int, default=90,
-                    help="сигнал старше N секунд от закрытия свечи считается "
-                         "устаревшим (0 — принимать любые; по умолчанию 90)")
+    ap.add_argument("--max-signal-age", type=int, default=None,
+                    help="порог возраста сигнала в секундах для источников, "
+                         "которых нет в bot.max_signal_age_per_source "
+                         "(0 — принимать любые; по умолчанию из config: 90)")
     ap.add_argument("--check-config", action="store_true",
                     help="проверить config.yml (все секции) и выйти")
     ap.add_argument("--self-test", action="store_true",
@@ -3721,6 +3783,22 @@ def main(argv: list[str] | None = None) -> int:
             max_cycles_per_source[str(_k).strip()] = int(_v)
         except (TypeError, ValueError):
             logger.warning("max_cycles_per_source: %r=%r не число — игнор",
+                           _k, _v)
+    # Возраст сигнала: fallback + порог по источникам (dmi5 тикает медленнее).
+    age_fallback = int(_f(bot_section.get("max_signal_age_sec")
+                          if bot_section.get("max_signal_age_sec") is not None
+                          else 90))
+    if args.max_signal_age is not None:
+        age_fallback = int(args.max_signal_age)
+    age_src_raw = bot_section.get("max_signal_age_per_source") or {}
+    if not isinstance(age_src_raw, dict):
+        age_src_raw = {}
+    max_signal_age_per_source = dict(DEFAULT_SIGNAL_MAX_AGE_PER_SOURCE)
+    for _k, _v in age_src_raw.items():
+        try:
+            max_signal_age_per_source[str(_k).strip()] = int(_v)
+        except (TypeError, ValueError):
+            logger.warning("max_signal_age_per_source: %r=%r не число — игнор",
                            _k, _v)
 
     mode = "live" if args.live else "paper"
@@ -3761,7 +3839,8 @@ def main(argv: list[str] | None = None) -> int:
         trailing_enabled=bool(dca_raw.get("trailing_enabled", True)),
         trail_trigger_pct=_f(dca_raw.get("trail_trigger_pct") or 0),
         trail_step_pct=_f(dca_raw.get("trail_step_pct") or 0),
-        max_signal_age=args.max_signal_age,
+        max_signal_age=age_fallback,
+        max_signal_age_per_source=max_signal_age_per_source,
         exit_maker_enabled=bool(dca_raw.get("exit_maker_enabled", True)),
         exit_maker_timeout_sec=_f(dca_raw.get("exit_maker_timeout_sec") or 15),
         max_exit_slippage_pct=_f(dca_raw.get("max_exit_slippage_pct") or 0.5),
@@ -3774,12 +3853,13 @@ def main(argv: list[str] | None = None) -> int:
         risk_day_reset_utc_hour=int(_f(rg_raw.get("day_reset_utc_hour") or 0)),
         risk_max_daily_loss_usdt=_f(rg_raw.get("max_daily_loss_usdt") or 0),
     )
-    logger.info("лимиты циклов: всего %d, по источникам %s (порог возраста "
-                "сигнала: %s с)",
+    logger.info("лимиты циклов: всего %d, по источникам %s; возраст сигнала: %s",
                 bp.max_cycles,
                 ", ".join(f"{k}={v}" for k, v in
                           sorted(bot.max_cycles_per_source.items())) or "нет",
-                bot.max_signal_age or "выкл")
+                ", ".join(f"{k}={v}с" for k, v in
+                          sorted(bot.max_signal_age_per_source.items()))
+                + f", прочие={bot.max_signal_age or 'выкл'}с")
     try:
         if args.once:
             bot.once()
