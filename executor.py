@@ -397,12 +397,51 @@ class BybitClient:
         self.base = cfg.base_url
         self.time_offset_ms = 0      # серверное время − локальное, мс
         self._last_sync_ms = 0       # когда последний раз синхронизировали
-        self.caller = ResilientCaller(
-            backoff=ExponentialBackoff(base=0.4, factor=2.0, max_delay=8.0,
-                                       jitter=0.2),
-            breaker=CircuitBreaker(failure_threshold=5, cooldown=20.0),
-            max_attempts=4,
-        )
+        # ── предохранители раздельно по назначению ────────────────────────
+        # Раньше был один общий breaker: сбой мониторинга запирал торговлю,
+        # а входы продолжали открываться при мёртвом мониторинге (сироты).
+        # Теперь:
+        #   trade   — ордера и сверки, ретраи как раньше (4 попытки);
+        #   monitor — только чтения сопровождения: 1 попытка и короткий
+        #             таймаут, т.к. следующий тик всё равно через 3 с.
+        # half_open_limit=4: после cooldown проходит полный тик мониторинга
+        # (get_position + open_orders + get_order по ссылкам), а не один вызов.
+        self.callers: dict[str, ResilientCaller] = {
+            p: ResilientCaller(
+                backoff=ExponentialBackoff(base=0.4, factor=2.0,
+                                           max_delay=8.0, jitter=0.2),
+                breaker=CircuitBreaker(failure_threshold=5, cooldown=20.0,
+                                       half_open_limit=4),
+                max_attempts=(1 if p == "monitor" else 4),
+            )
+            for p in ("trade", "monitor")
+        }
+        self._purpose = "trade"          # текущий контекст вызова
+        self._degraded_since: dict[str, float] = {}  # purpose → когда сбой
+
+    # ── контекст вызова: торговля или сопровождение ───────────────────────
+    def _resolve_purpose(self, purpose: str | None) -> str:
+        return purpose or self._purpose or "trade"
+
+    def _http_timeout(self, purpose: str | None = None) -> tuple[float, float]:
+        """(connect, read). Монитору хватит 2/3 с: ретрай — следующий тик."""
+        return (2.0, 3.0) if self._resolve_purpose(purpose) == "monitor" \
+            else (3.0, 7.0)
+
+    @contextlib.contextmanager
+    def api_purpose(self, purpose: str):
+        """Временный контекст вызовов: внутри — свой breaker и таймаут."""
+        prev = self._purpose
+        self._purpose = purpose
+        try:
+            yield
+        finally:
+            self._purpose = prev
+
+    def degraded_secs(self, purpose: str = "monitor") -> float:
+        """Сколько секунд подряд контур в деградации (0 — всё в порядке)."""
+        since = self._degraded_since.get(purpose)
+        return 0.0 if since is None else max(0.0, time.monotonic() - since)
 
     def _sign(self, ts: int, payload: str) -> str:
         msg = f"{ts}{self.cfg.api_key}{self.cfg.recv_window_ms}{payload}"
@@ -452,58 +491,82 @@ class BybitClient:
         raise BybitApiError(rc, str(data.get("retMsg", "")),
                             retryable=rc in _RETRYABLE_CODES)
 
-    def _call_resilient(self, fn, *, max_attempts: int | None = None) -> Any:
+    def _call_resilient(self, fn, *, max_attempts: int | None = None,
+                        purpose: str | None = None) -> Any:
         """Единая точка ретраев: tenacity (логирование) + ResilientCaller (breaker)."""
+        resolved = self._resolve_purpose(purpose)
+        caller = self.callers[resolved]
+
         # tenacity снаружи — логирует каждую паузу перед повтором
         def _inner():
-            return self.caller.call(fn, retryable=_bybit_retryable,
-                                    max_attempts=max_attempts)  # type: ignore
+            return caller.call(fn, retryable=_bybit_retryable,
+                               max_attempts=max_attempts)  # type: ignore
 
         if HAS_TENACITY:
             # tenacity ретраит только retryable исключения — остальные сразу всплывают
             dec = retry(
                 retry=retry_if_exception(_bybit_retryable),
-                stop=stop_after_attempt(max_attempts or self.caller.max_attempts),
+                stop=stop_after_attempt(max_attempts or caller.max_attempts),
                 wait=wait_exponential_jitter(initial=0.4, max=8, jitter=2),
                 before_sleep=before_sleep_log(logger, logging.WARNING),
                 reraise=True,
             )
-            return dec(_inner)()
+            try:
+                result = dec(_inner)()
+            except Exception:
+                # Помечаем деградацию контура: по ней бот решает, можно ли
+                # открывать новые циклы (слепой вход = сироты).
+                self._degraded_since.setdefault(resolved, time.monotonic())
+                raise
+            self._degraded_since.pop(resolved, None)
+            return result
         else:
-            return _inner()
+            try:
+                result = _inner()
+            except Exception:
+                self._degraded_since.setdefault(resolved, time.monotonic())
+                raise
+            self._degraded_since.pop(resolved, None)
+            return result
 
     def _get(self, path: str, params: dict | None = None,
-             signed: bool = False) -> dict:
+             signed: bool = False, purpose: str | None = None) -> dict:
         params = dict(params or {})
+        timeout = self._http_timeout(purpose)
         if not signed:
             def fn():
-                r = requests.get(self.base + path, params=params, timeout=(3, 7))
+                r = requests.get(self.base + path, params=params,
+                                 timeout=timeout)
                 return self._check(r)
-            return self._call_resilient(fn)
+            return self._call_resilient(fn, purpose=purpose)
         qs = urllib.parse.urlencode(sorted(params.items()))
 
         def fn():
             ts = int(time.time() * 1000) + self.time_offset_ms
-            r = requests.get(self.base + path + "?" + qs, timeout=(3, 7),
+            r = requests.get(self.base + path + "?" + qs, timeout=timeout,
                              headers=self._headers(ts, self._sign(ts, qs)))
             return self._check(r)
-        return self._call_resilient(fn)
+        return self._call_resilient(fn, purpose=purpose)
 
-    def _post(self, path: str, body: dict) -> dict:
+    def _post(self, path: str, body: dict,
+              purpose: str | None = "trade") -> dict:
         data = json.dumps(body, separators=(",", ":"))
+        timeout = self._http_timeout(purpose)
 
         def fn():
             ts = int(time.time() * 1000) + self.time_offset_ms
-            r = requests.post(self.base + path, data=data, timeout=(3, 7),
+            r = requests.post(self.base + path, data=data, timeout=timeout,
                               headers=self._headers(ts, self._sign(ts, data)))
             return self._check(r)
-        return self._call_resilient(fn)
+        return self._call_resilient(fn, purpose=purpose)
 
     # публичные
     def server_time(self) -> int:
         # поле time лежит в корне ответа, а не в result — читаем сырой JSON.
+        timeout = self._http_timeout()
+
         def fn():
-            r = requests.get(self.base + "/v5/market/time", timeout=(3, 7))
+            r = requests.get(self.base + "/v5/market/time", timeout=timeout)
             if not 200 <= r.status_code < 300:
                 raise ResponseError(r.status_code, r.text[:200])
             return int(r.json().get("time", 0))
@@ -1271,6 +1334,10 @@ class DcaBot:
                  # Лимит одновременных циклов на источник сигналов
                  # ({"midcap": 1, "dmi5": 2}); max_cycles остаётся потолком.
                  max_cycles_per_source: dict[str, int] | None = None,
+                 # Сторож API: слепой вход, бэкофф монитора, троттлинг журнала.
+                 blind_block_sec: float = 60.0,
+                 monitor_backoff_sec: tuple[float, ...] = (15.0, 30.0, 60.0),
+                 api_error_log_sec: float = 60.0,
                  # Риск-гард: пауза после стопов и дневной лимит убытка.
                  risk_max_consecutive_stops: int = 0,
                  risk_pause_after_stops_min: int = 0,
@@ -1298,6 +1365,19 @@ class DcaBot:
             if _f(v) > 0}
         self._unknown_sources_logged: set[str] = set()
         self._known_sources = _KNOWN_SOURCES | set(self.max_cycles_per_source)
+        # ── Сторож API ────────────────────────────────────────────────────
+        # blind_block_sec: сколько секунд деградации мониторинга считаем
+        # слепотой — новые циклы не открываем (иначе позиция без присмотра).
+        self.blind_block_sec = max(0.0, _f(blind_block_sec))
+        # monitor_backoff_sec: пауза между тактами монитора после ошибки.
+        self.monitor_backoff_sec = tuple(
+            float(x) for x in (monitor_backoff_sec or ()) if _f(x) > 0)
+        # api_error_log_sec: не чаще одной записи на операцию в N секунд.
+        self.api_error_log_sec = max(0.0, _f(api_error_log_sec))
+        self._monitor_retry_at = 0.0
+        self._monitor_fail_streak = 0
+        self._api_error_last: dict[str, float] = {}
+        self._api_error_suppressed: dict[str, int] = {}
         # ── защита от проскальзывания на выходах (SC-004: p95 close до 10%) ──
         self.exit_maker_enabled = bool(exit_maker_enabled)
         self.exit_maker_timeout_sec = max(0.0, _f(exit_maker_timeout_sec))
@@ -1485,7 +1565,12 @@ class DcaBot:
                         last_hb = now
                         self._log_heartbeat(now)
                 if now >= next_time_sync:
-                    self.client.sync_time()
+                    # Часы — не повод падать: сбой сети не должен выкидывать
+                    # из run() (иначе рестарт сервиса и потеря такта).
+                    try:
+                        self.client.sync_time()
+                    except Exception as e:  # noqa: BLE001
+                        logger.warning("синхронизация часов не удалась: %s", e)
                     next_time_sync = now + 600.0  # пересинхронизация раз в 10 мин
                 time.sleep(0.05)
             except KeyboardInterrupt:
@@ -1665,6 +1750,22 @@ class DcaBot:
                          reason_detail=f"символ снят с торгов ({delist})",
                          source=source)
             return
+        # ── Слепота API: не открываем цикл, который не сможем сопроводить ──
+        # Если мониторинг не отвечает дольше blind_block_sec, вход запрещён:
+        # иначе позиция откроется, а бот её не увидит (сироты BARD/KGEN 13.11).
+        blind_sec = self._api_blind_secs()
+        if self.blind_block_sec > 0 and blind_sec >= self.blind_block_sec:
+            self._reject(sig_id, "exchange_limits", symbol=symbol,
+                         reject_reason="api_blind",
+                         reason_detail=f"мониторинг недоступен "
+                                       f"{blind_sec:.0f} с >= "
+                                       f"{self.blind_block_sec:.0f} с — "
+                                       f"вход без сопровождения запрещён",
+                         blind_sec=round(blind_sec, 1),
+                         blind_block_sec=self.blind_block_sec,
+                         source=source)
+            return
+
         notional = planned_ladder_notional(self.p)
         if self.p.max_notional_usdt and notional > self.p.max_notional_usdt:
             self._reject(sig_id, "exchange_limits", symbol=symbol,
@@ -1715,6 +1816,19 @@ class DcaBot:
                            reason=reason, **extra)
         logger.info("сигнал %s отклонён: %s%s", sig_id, reason,
                     f" ({extra.get('reason_detail')})" if extra.get("reason_detail") else "")
+
+    def _api_blind_secs(self) -> float:
+        """Сколько секунд контур мониторинга в деградации (0 — всё в порядке).
+
+        У paper-клиента счётчика нет — считаем, что всё в порядке.
+        """
+        fn = getattr(self.client, "degraded_secs", None)
+        if not callable(fn):
+            return 0.0
+        try:
+            return float(fn("monitor"))
+        except Exception:  # noqa: BLE001 — сторож не должен ломать вход
+            return 0.0
 
     def _max_age_for(self, source: str) -> int:
         """Порог возраста сигнала для источника, секунд (0 — не проверять).
@@ -1811,8 +1925,8 @@ class DcaBot:
                 self._instruments[symbol] = info
                 return info
         except Exception as e:
-            self.journal.write("api_error", operation="instruments",
-                               symbol=symbol, error=str(e))
+            self._api_error("instruments",
+                            symbol=symbol, error=str(e))
         return None
 
     def _apply_leverage(self, symbol: str) -> None:
@@ -1978,8 +2092,8 @@ class DcaBot:
         try:
             pos = self.client.get_position(c["symbol"])
         except Exception as e:  # noqa: BLE001 — не терять сигнал из-за сверки
-            self.journal.write("api_error", operation="adopt_position",
-                               symbol=c["symbol"], error=str(e))
+            self._api_error("adopt_position",
+                            symbol=c["symbol"], error=str(e))
             return False
         if not pos:
             return False
@@ -2000,8 +2114,8 @@ class DcaBot:
         try:
             self._on_fill(c, link, "entry", qty, price, fee, now, order or {})
         except Exception as e:  # noqa: BLE001 — позиция уже на бирже
-            self.journal.write("api_error", operation="adopt_on_fill",
-                               symbol=c["symbol"], error=str(e))
+            self._api_error("adopt_on_fill",
+                            symbol=c["symbol"], error=str(e))
             logger.error("принятая позиция %s: пост-обработка неполна: %s",
                          c["symbol"], e)
             self._sync_exchange_stop(c)
@@ -2055,8 +2169,8 @@ class DcaBot:
                 order = self.client.get_order(c["symbol"], link,
                                               order_id=order_id)
             except Exception as e:
-                self.journal.write("api_error", operation="get_order",
-                                   symbol=c["symbol"], link=link, error=str(e))
+                self._api_error("get_order",
+                                symbol=c["symbol"], link=link, error=str(e))
                 order = None
             if order is not None:
                 last = order
@@ -2077,8 +2191,8 @@ class DcaBot:
                 logger.info("cancel_order %s %s: 110001 (уже исполнен или слишком поздно) — игнорируем",
                             c["symbol"], link)
             else:
-                self.journal.write("api_error", operation="cancel_order",
-                                   symbol=c["symbol"], link=link, error=str(e))
+                self._api_error("cancel_order",
+                                symbol=c["symbol"], link=link, error=str(e))
 
     def _place_tp(self, c: dict, price: float) -> None:
         tp_side = "Sell" if c["side"] == "Buy" else "Buy"
@@ -2465,8 +2579,8 @@ class DcaBot:
                 logger.info("clear_trading_stop %s: 34040 (not modified) — игнорируем",
                             c["symbol"])
             else:
-                self.journal.write("api_error", operation="clear_trading_stop",
-                                   symbol=c["symbol"], error=str(e))
+                self._api_error("clear_trading_stop",
+                                symbol=c["symbol"], error=str(e))
 
     def _sync_position(self, c: dict) -> None:
         """Биржа закрыла позицию сама — финализировать цикл по факту.
@@ -3102,8 +3216,8 @@ class DcaBot:
                         st["mk_link"] = link
                         st["mk_ts"] = time.time()
                     except Exception as e:  # noqa: BLE001 — PostOnly-отказ и т.п.
-                        self.journal.write("api_error", operation="place_maker_close",
-                                           symbol=c["symbol"], error=str(e))
+                        self._api_error("place_maker_close",
+                                        symbol=c["symbol"], error=str(e))
             else:
                 if book is not None:
                     self.journal.write(
@@ -3123,8 +3237,8 @@ class DcaBot:
         try:
             ob = self.client.orderbook(symbol)
         except Exception as e:  # noqa: BLE001
-            self.journal.write("api_error", operation="orderbook",
-                               symbol=symbol, error=str(e))
+            self._api_error("orderbook",
+                            symbol=symbol, error=str(e))
             return {"bids": [], "asks": []}
         return ob if isinstance(ob, dict) else {"bids": [], "asks": []}
 
@@ -3207,8 +3321,8 @@ class DcaBot:
             if self._is_zero_position_error(e) \
                     and self._finalize_flat_cycle(c):
                 return True
-            self.journal.write("api_error", operation="market_close",
-                               symbol=c["symbol"], reason=reason, error=str(e))
+            self._api_error("market_close",
+                            symbol=c["symbol"], reason=reason, error=str(e))
             logger.error("закрытие %s (%s) не удалось: %s",
                          c["symbol"], reason, e)
             return False
@@ -3329,15 +3443,61 @@ class DcaBot:
     # ── мониторинг ────────────────────────────────────────────────────────────
 
     def _monitor_cycles(self) -> None:
+        now = time.monotonic()
+        if now < self._monitor_retry_at:
+            # Пауза после серии ошибок: не долбим мёртвый API каждые 3 с.
+            return
+        failed = False
+        # Внутри такта — контекст мониторинга: свой предохранитель и короткий
+        # таймаут. Записи (ордера) идут через торговый контур (см. _post).
+        context = getattr(self.client, "api_purpose", None)
         for c in list(self.cycles.values()):
             if c.get("closed"):
                 continue
             try:
-                self._monitor_cycle(c)
+                if context is None:
+                    self._monitor_cycle(c)
+                else:
+                    with context("monitor"):
+                        self._monitor_cycle(c)
             except Exception as e:
-                self.journal.write("api_error", operation="monitor",
-                                   symbol=c["symbol"], error=str(e))
+                failed = True
+                self._api_error("monitor", symbol=c["symbol"], error=str(e))
                 logger.error("ошибка мониторинга %s: %s", c["symbol"], e)
+        if failed:
+            delays = self.monitor_backoff_sec
+            if delays:
+                idx = min(self._monitor_fail_streak, len(delays) - 1)
+                self._monitor_retry_at = time.monotonic() + delays[idx]
+            self._monitor_fail_streak = min(self._monitor_fail_streak + 1,
+                                            max(1, len(delays)))
+        else:
+            self._monitor_fail_streak = 0
+            self._monitor_retry_at = 0.0
+
+    def _api_error(self, operation: str, **kw: Any) -> None:
+        """Записать api_error с троттлингом: 1 запись на операцию в N секунд.
+
+        При деградации API одна и та же ошибка повторяется каждые 3 с; в
+        журнале нужен факт и частота, а не сотни одинаковых строк. Число
+        подавленных повторов уходит в следующую запись полем suppressed.
+        """
+        try:
+            now = time.time()
+            window = self.api_error_log_sec
+            if window > 0:
+                last = self._api_error_last.get(operation, 0.0)
+                if last and now - last < window:
+                    self._api_error_suppressed[operation] = (
+                        self._api_error_suppressed.get(operation, 0) + 1)
+                    return
+            suppressed = self._api_error_suppressed.pop(operation, 0)
+            self._api_error_last[operation] = now
+            if suppressed:
+                kw["suppressed"] = suppressed
+            self.journal.write("api_error", operation=operation, **kw)
+        except Exception:  # noqa: BLE001 — журнал не должен ронять бота
+            pass
 
     def _monitor_cycle(self, c: dict) -> None:
         now = int(time.time() * 1000)
@@ -3385,9 +3545,9 @@ class DcaBot:
                     # Сбой пост-обработки (например, TP в нулевую позицию)
                     # не должен повторять один и тот же филл каждый такт:
                     # фиксируем прогресс и убираем терминальный линк ниже.
-                    self.journal.write("api_error", operation="on_fill",
-                                       symbol=c["symbol"], link=link,
-                                       role=role, error=str(e))
+                    self._api_error("on_fill",
+                                    symbol=c["symbol"], link=link,
+                                    role=role, error=str(e))
                     logger.error("филл %s %s (%s): пост-обработка неполна: %s",
                                  c["symbol"], link, role, e)
                 finally:
@@ -3522,8 +3682,8 @@ class DcaBot:
         try:
             rows = self.client.all_positions()
         except Exception as e:  # noqa: BLE001 — сверка не должна ронять цикл
-            self.journal.write("api_error", operation="reconcile_positions",
-                               error=str(e))
+            self._api_error("reconcile_positions",
+                            error=str(e))
             logger.error("сверка позиций не удалась: %s", e)
             return self._positions_on_exchange, 0
         self._last_reconcile_at = time.monotonic()
@@ -3561,8 +3721,8 @@ class DcaBot:
                    "links": {link: {"order_id": (order or {}).get("orderId")}}}
             filled = self._wait_fill(ctx, link, self.bp.fill_timeout_ms)
         except Exception as e:  # noqa: BLE001 — сироту добьём следующим тактом
-            self.journal.write("api_error", operation="orphan_close",
-                               symbol=symbol, error=str(e))
+            self._api_error("orphan_close",
+                            symbol=symbol, error=str(e))
             logger.error("сирота %s: закрыть не удалось: %s", symbol, e)
             return False
         cum = _f(filled.get("cumExecQty")) if filled else 0.0
@@ -3606,8 +3766,8 @@ class DcaBot:
                     exch_pos.extend(rcon.parse_positions([row]))
                 exch_orders.extend(rcon.parse_orders(self.client.open_orders(sym)))
             except Exception as e:
-                self.journal.write("api_error", operation="reconcile",
-                                   symbol=sym, error=str(e))
+                self._api_error("reconcile",
+                                symbol=sym, error=str(e))
         local_pos = [
             rcon.LocalPosition(symbol=c["symbol"], side=c["side"], qty=c["qty"],
                                avg_entry=c["avg_entry"], cycle_id=cid)
@@ -3657,16 +3817,16 @@ class DcaBot:
                                     reduce_only=False, tif="GTC", role="dca",
                                     link=d.ref_id)
                     except Exception as e:
-                        self.journal.write("api_error", operation="recreate_order",
-                                           symbol=c["symbol"], link=d.ref_id,
-                                           error=str(e))
+                        self._api_error("recreate_order",
+                                        symbol=c["symbol"], link=d.ref_id,
+                                        error=str(e))
             elif d.action == "cancel_exchange_order" and d.ref_id:
                 try:
                     self.client.cancel_order(d.symbol, d.ref_id)
                 except Exception as e:
-                    self.journal.write("api_error", operation="cancel_exchange",
-                                       symbol=d.symbol, link=d.ref_id,
-                                       error=str(e))
+                    self._api_error("cancel_exchange",
+                                    symbol=d.symbol, link=d.ref_id,
+                                    error=str(e))
         self._resync_all_stops()
         self._save_state()
 
@@ -3800,6 +3960,18 @@ def main(argv: list[str] | None = None) -> int:
         except (TypeError, ValueError):
             logger.warning("max_signal_age_per_source: %r=%r не число — игнор",
                            _k, _v)
+    # Сторож API: слепой вход, бэкофф монитора, троттлинг журнала ошибок.
+    blind_block_sec = _f(bot_section.get("blind_block_sec")
+                         if bot_section.get("blind_block_sec") is not None
+                         else 60)
+    api_error_log_sec = _f(bot_section.get("api_error_log_sec")
+                           if bot_section.get("api_error_log_sec") is not None
+                           else 60)
+    backoff_raw = bot_section.get("monitor_backoff_sec") or [15, 30, 60]
+    if not isinstance(backoff_raw, (list, tuple)):
+        backoff_raw = [backoff_raw]
+    monitor_backoff_sec = tuple(
+        float(_f(x)) for x in backoff_raw if _f(x) > 0) or (15.0, 30.0, 60.0)
 
     mode = "live" if args.live else "paper"
     if mode == "live" and (not bybit_cfg.api_key or not bybit_cfg.api_secret):
@@ -3841,6 +4013,9 @@ def main(argv: list[str] | None = None) -> int:
         trail_step_pct=_f(dca_raw.get("trail_step_pct") or 0),
         max_signal_age=age_fallback,
         max_signal_age_per_source=max_signal_age_per_source,
+        blind_block_sec=blind_block_sec,
+        monitor_backoff_sec=monitor_backoff_sec,
+        api_error_log_sec=api_error_log_sec,
         exit_maker_enabled=bool(dca_raw.get("exit_maker_enabled", True)),
         exit_maker_timeout_sec=_f(dca_raw.get("exit_maker_timeout_sec") or 15),
         max_exit_slippage_pct=_f(dca_raw.get("max_exit_slippage_pct") or 0.5),
@@ -3860,6 +4035,11 @@ def main(argv: list[str] | None = None) -> int:
                 ", ".join(f"{k}={v}с" for k, v in
                           sorted(bot.max_signal_age_per_source.items()))
                 + f", прочие={bot.max_signal_age or 'выкл'}с")
+    logger.info("сторож API: слепой вход при деградации монитора %s с; "
+                "бэкофф монитора %s; журнал ошибок не чаще 1/%s с",
+                bot.blind_block_sec or "выкл",
+                "/".join(f"{x:g}" for x in bot.monitor_backoff_sec) + " с",
+                bot.api_error_log_sec or "выкл")
     try:
         if args.once:
             bot.once()

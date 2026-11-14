@@ -138,6 +138,14 @@ def make_bot(client=None, **kw):
     bot.exit_maker_enabled, bot.exit_maker_timeout_sec = True, 15.0
     bot.max_exit_slippage_pct, bot.exit_force_after_sec = 0.5, 180.0
     bot.max_signal_age = 0  # по умолчанию выключен в фейках: сигналы «старые»
+    # Сторож API: в фейках выключен (вход не блокируется, журнал не троттлится).
+    bot.blind_block_sec = 0.0
+    bot.monitor_backoff_sec = ()
+    bot.api_error_log_sec = 0.0
+    bot._monitor_retry_at = 0.0
+    bot._monitor_fail_streak = 0
+    bot._api_error_last = {}
+    bot._api_error_suppressed = {}
     bot.max_signal_age_per_source = {}  # пороги по источникам выключены
     bot.max_cycles_per_source = {}  # лимиты по источникам выключены
     bot._known_sources = set(E.DEFAULT_MAX_CYCLES_PER_SOURCE)
