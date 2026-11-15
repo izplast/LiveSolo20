@@ -140,6 +140,8 @@ def make_bot(client=None, **kw):
     bot.max_signal_age = 0  # по умолчанию выключен в фейках: сигналы «старые»
     # Сторож API: в фейках выключен (вход не блокируется, журнал не троттлится).
     bot.blind_block_sec = 0.0
+    bot.blind_probe_sec = 15.0
+    bot._blind_probe_at = 0.0
     bot.monitor_backoff_sec = ()
     bot.api_error_log_sec = 0.0
     bot._monitor_retry_at = 0.0

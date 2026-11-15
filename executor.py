@@ -443,6 +443,25 @@ class BybitClient:
         since = self._degraded_since.get(purpose)
         return 0.0 if since is None else max(0.0, time.monotonic() - since)
 
+    def monitor_alive(self) -> bool:
+        """Пробный вызов контура сопровождения: жив ли он прямо сейчас.
+
+        Нужен, потому что флаг деградации снимается только успешным вызовом
+        этого контура. При нуле открытых циклов монитор не делает вызовов, и
+        флаг «залипает» на часы: 15.11 после единственного сбоя в 22:04 бот
+        восемь часов отклонял входы как api_blind (68 отказов).
+
+        Проба — подписанное чтение (тот же /v5/position/list, что и сверка):
+        публичный /v5/market/time мог бы отвечать, пока приватный контур лежит.
+        Успешный вызов сам снимает флаг (см. _call_resilient).
+        """
+        try:
+            with self.api_purpose("monitor"):
+                self.all_positions()
+            return True
+        except Exception:  # noqa: BLE001 — проба не должна ронять вход
+            return False
+
     def _sign(self, ts: int, payload: str) -> str:
         msg = f"{ts}{self.cfg.api_key}{self.cfg.recv_window_ms}{payload}"
         return hmac.new(self.cfg.api_secret.encode("utf-8"), msg.encode("utf-8"),
@@ -1338,6 +1357,7 @@ class DcaBot:
                  blind_block_sec: float = 60.0,
                  monitor_backoff_sec: tuple[float, ...] = (15.0, 30.0, 60.0),
                  api_error_log_sec: float = 60.0,
+                 blind_probe_sec: float = 15.0,
                  # Риск-гард: пауза после стопов и дневной лимит убытка.
                  risk_max_consecutive_stops: int = 0,
                  risk_pause_after_stops_min: int = 0,
@@ -1374,6 +1394,10 @@ class DcaBot:
             float(x) for x in (monitor_backoff_sec or ()) if _f(x) > 0)
         # api_error_log_sec: не чаще одной записи на операцию в N секунд.
         self.api_error_log_sec = max(0.0, _f(api_error_log_sec))
+        # blind_probe_sec: как часто подтверждать слепоту живой пробой
+        # (флаг деградации залипает, пока нет открытых циклов).
+        self.blind_probe_sec = max(0.0, _f(blind_probe_sec))
+        self._blind_probe_at = 0.0
         self._monitor_retry_at = 0.0
         self._monitor_fail_streak = 0
         self._api_error_last: dict[str, float] = {}
@@ -1821,14 +1845,35 @@ class DcaBot:
         """Сколько секунд контур мониторинга в деградации (0 — всё в порядке).
 
         У paper-клиента счётчика нет — считаем, что всё в порядке.
+
+        Флаг деградации снимается только успешным вызовом контура. Пока
+        открытых циклов нет, вызовов нет — и флаг может «залипнуть» на часы
+        (15.11: один сбой в 22:04 заблокировал входы до утра). Поэтому перед
+        блокировкой подтверждаем слепоту живой пробой, не чаще
+        blind_probe_sec: успешная проба снимает флаг.
         """
         fn = getattr(self.client, "degraded_secs", None)
         if not callable(fn):
             return 0.0
         try:
-            return float(fn("monitor"))
+            secs = float(fn("monitor"))
         except Exception:  # noqa: BLE001 — сторож не должен ломать вход
             return 0.0
+        if secs < self.blind_block_sec or self.blind_block_sec <= 0:
+            return secs
+        probe = getattr(self.client, "monitor_alive", None)
+        if not callable(probe) or self.blind_probe_sec <= 0:
+            return secs
+        now = time.monotonic()
+        if now < self._blind_probe_at:
+            return secs
+        self._blind_probe_at = now + self.blind_probe_sec
+        try:
+            if probe():
+                return 0.0
+        except Exception:  # noqa: BLE001
+            pass
+        return secs
 
     def _max_age_for(self, source: str) -> int:
         """Порог возраста сигнала для источника, секунд (0 — не проверять).
@@ -3670,6 +3715,21 @@ class DcaBot:
     # ── сверка на старте ──────────────────────────────────────────────────────
 
     def _reconcile_positions(self) -> tuple[int, int]:
+        """Сверка в контуре сопровождения: это чтения, а не торговля.
+
+        Раньше сверка шла через торговый предохранитель: 4 попытки по (3, 7) с
+        на мёртвом demo-API — это до ~40 с на одну сверку (15.11 в 06:50 такт
+        занял 85 с), и её сбои размыкали ИМЕННО торговый breaker, после чего
+        даже sync_time получал «предохранитель open». Записи внутри сверки
+        (закрытие сироты) всё равно уходят через _post(purpose="trade").
+        """
+        context = getattr(self.client, "api_purpose", None)
+        if context is None:
+            return self._reconcile_positions_body()
+        with context("monitor"):
+            return self._reconcile_positions_body()
+
+    def _reconcile_positions_body(self) -> tuple[int, int]:
         """Сверить все биржевые позиции с открытыми циклами — в обе стороны.
 
         (a) Позиция без цикла — сирота (вход исполнился, но бот его не учёл):
@@ -3972,6 +4032,9 @@ def main(argv: list[str] | None = None) -> int:
         backoff_raw = [backoff_raw]
     monitor_backoff_sec = tuple(
         float(_f(x)) for x in backoff_raw if _f(x) > 0) or (15.0, 30.0, 60.0)
+    blind_probe_sec = _f(bot_section.get("blind_probe_sec")
+                         if bot_section.get("blind_probe_sec") is not None
+                         else 15)
 
     mode = "live" if args.live else "paper"
     if mode == "live" and (not bybit_cfg.api_key or not bybit_cfg.api_secret):
@@ -4016,6 +4079,7 @@ def main(argv: list[str] | None = None) -> int:
         blind_block_sec=blind_block_sec,
         monitor_backoff_sec=monitor_backoff_sec,
         api_error_log_sec=api_error_log_sec,
+        blind_probe_sec=blind_probe_sec,
         exit_maker_enabled=bool(dca_raw.get("exit_maker_enabled", True)),
         exit_maker_timeout_sec=_f(dca_raw.get("exit_maker_timeout_sec") or 15),
         max_exit_slippage_pct=_f(dca_raw.get("max_exit_slippage_pct") or 0.5),
@@ -4035,9 +4099,11 @@ def main(argv: list[str] | None = None) -> int:
                 ", ".join(f"{k}={v}с" for k, v in
                           sorted(bot.max_signal_age_per_source.items()))
                 + f", прочие={bot.max_signal_age or 'выкл'}с")
-    logger.info("сторож API: слепой вход при деградации монитора %s с; "
-                "бэкофф монитора %s; журнал ошибок не чаще 1/%s с",
+    logger.info("сторож API: слепой вход при деградации монитора %s с "
+                "(проверка пробой не реже 1/%s с); бэкофф монитора %s; "
+                "журнал ошибок не чаще 1/%s с",
                 bot.blind_block_sec or "выкл",
+                bot.blind_probe_sec or "выкл",
                 "/".join(f"{x:g}" for x in bot.monitor_backoff_sec) + " с",
                 bot.api_error_log_sec or "выкл")
     try:

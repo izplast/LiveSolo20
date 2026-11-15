@@ -261,14 +261,26 @@ def test_api_error_throttle_disabled():
 # ── 4. слепой вход ───────────────────────────────────────────────────────────
 
 class BlindClient(FakeClient):
-    """Клиент, у которого мониторинг деградировал N секунд назад."""
+    """Клиент, у которого мониторинг деградировал N секунд назад.
 
-    def __init__(self, secs):
+    alive=True — «флаг залип»: счётчик деградации не сброшен, но API отвечает.
+    Тогда успешная проба обязана вернуть вход (иначе бот слепнет навсегда).
+    """
+
+    def __init__(self, secs, alive=False):
         super().__init__()
         self.secs = secs
+        self.alive = alive
+        self.probes = 0
 
     def degraded_secs(self, purpose="monitor"):
         return self.secs
+
+    def monitor_alive(self):
+        self.probes += 1
+        if self.alive:
+            self.secs = 0.0
+        return self.alive
 
 
 def _signal(tag="1", symbol="TSTUSDT"):
@@ -342,6 +354,112 @@ def test_paper_client_without_counter():
           bot._api_blind_secs())
 
 
+# ── 5. залипание флага деградации (15.11: 8 ч блокировки) ───────────────────
+
+def _blind_reject(bot, sig):
+    return [kw for kw in _rejects(bot, sig["signal_id"])
+            if kw.get("reject_reason") == "api_blind"]
+
+
+def test_stuck_flag_unblocks_after_probe():
+    """Флаг 9999 с, но API жив → проба снимает блокировку."""
+    client = BlindClient(9999.0, alive=True)
+    bot = _bot_for_signal(client)
+    sig = _signal()
+    bot._handle_signal(sig, int(time.time() * 1000))
+    check("проба мониторинга сделана", client.probes == 1, client.probes)
+    check("живая проба снимает слепой вход", _blind_reject(bot, sig) == [])
+    check("флаг деградации сброшен", bot._api_blind_secs() == 0.0,
+          bot._api_blind_secs())
+
+
+def test_probe_throttled_and_still_blocked():
+    """API мёртв: проба не чаще blind_probe_sec, вход по-прежнему закрыт."""
+    client = BlindClient(9999.0, alive=False)
+    bot = _bot_for_signal(client)
+    bot.blind_probe_sec = 15.0
+    sig1 = _signal(symbol="AAAUSDT")
+    bot._handle_signal(sig1, int(time.time() * 1000))
+    check("мёртвая проба не снимает блокировку", len(_blind_reject(bot, sig1)) == 1)
+    check("первая проба сделана", client.probes == 1, client.probes)
+    sig2 = _signal(symbol="BBBUSDT")
+    bot._handle_signal(sig2, int(time.time() * 1000))
+    check("вторая проба подавлена окном", client.probes == 1, client.probes)
+    check("второй вход тоже отклонён", len(_blind_reject(bot, sig2)) == 1)
+    bot._blind_probe_at = 0.0          # окно истекло
+    sig3 = _signal(symbol="CCCUSDT")
+    bot._handle_signal(sig3, int(time.time() * 1000))
+    check("после окна проба повторилась", client.probes == 2, client.probes)
+
+
+def test_probe_disabled():
+    """blind_probe_sec=0 — проб нет, блокировка по счётчику."""
+    client = BlindClient(9999.0, alive=True)
+    bot = _bot_for_signal(client)
+    bot.blind_probe_sec = 0.0
+    sig = _signal()
+    bot._handle_signal(sig, int(time.time() * 1000))
+    check("проба выключена", client.probes == 0, client.probes)
+    check("вход отклонён по счётчику", len(_blind_reject(bot, sig)) == 1)
+
+
+# ── 6. сверка позиций идёт контуром мониторинга, а не торговли ──────────────
+
+def test_reconcile_uses_monitor_contour():
+    http = FakeHttp()
+    c = _client(http)
+    bot = make_bot(client=c)
+    bot.cycles = {}
+    _patch(http)
+    try:
+        n_pos, n_orph = bot._reconcile_positions()
+    finally:
+        _unpatch()
+    check("сверка вернула нули при сбое", (n_pos, n_orph) == (0, 0),
+          (n_pos, n_orph))
+    check("сверка сделала 1 запрос (без 4 ретраев торговли)",
+          len(http.get_calls) == 1, len(http.get_calls))
+    check("таймаут сверки мониторный (2, 3)",
+          http.get_calls[0][1] == (2.0, 3.0), http.get_calls[0][1])
+    check("деградация отнесена к монитору",
+          c.degraded_secs("monitor") >= 0.0, c.degraded_secs("monitor"))
+    check("торговый контур не тронут",
+          c.degraded_secs("trade") == 0.0
+          and c.callers["trade"].breaker.state == "closed",
+          (c.degraded_secs("trade"), c.callers["trade"].breaker.state))
+
+
+def test_probe_is_signed_read():
+    """Проба — подписанное чтение позиций, а не публичный market/time."""
+    http = FakeHttp()
+    c = _client(http)
+    http.fail_get = False
+    _patch(http)
+    try:
+        alive = c.monitor_alive()
+    finally:
+        _unpatch()
+    check("проба вернула «жив»", alive is True, alive)
+    check("проба читает позиции (подписанный запрос)",
+          any("position/list" in u for u, _ in http.get_calls),
+          [u for u, _ in http.get_calls])
+    check("проба идёт коротким таймаутом монитора",
+          http.get_calls[0][1] == (2.0, 3.0), http.get_calls[0][1])
+
+
+def test_probe_dead_api_returns_false():
+    http = FakeHttp()
+    c = _client(http)
+    _patch(http)
+    try:
+        alive = c.monitor_alive()
+    finally:
+        _unpatch()
+    check("мёртвый API → проба False", alive is False, alive)
+    check("проба не ретраится (1 запрос)", len(http.get_calls) == 1,
+          len(http.get_calls))
+
+
 def main() -> int:
     test_callers_are_separate()
     test_monitor_timeout_shorter()
@@ -355,6 +473,12 @@ def main() -> int:
     test_short_degradation_allowed()
     test_blind_block_disabled()
     test_paper_client_without_counter()
+    test_stuck_flag_unblocks_after_probe()
+    test_probe_throttled_and_still_blocked()
+    test_probe_disabled()
+    test_reconcile_uses_monitor_contour()
+    test_probe_is_signed_read()
+    test_probe_dead_api_returns_false()
     if FAILS:
         print(f"\nFAILED: {FAILS}")
         return 1
