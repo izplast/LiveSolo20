@@ -24,13 +24,19 @@
 - `bot.py`, `executor.py` и `live_screener_midcap.py` управляются через **runsv**,
   не вручную.
 - Сервисы: `midcap-bot` (бот + исполнитель) и `midcap-screener`.
-- `sv` без переменной окружения падает (`unable to change to service directory`):
-  префикс обязателен —
+- `sv` теперь работает **без префикса**: обёртка `/usr/local/bin/sv` подставляет
+  `SVDIR`/`LOGDIR`, плюс значения прописаны в `~/.bashrc` и `/etc/profile.d/midcap-sv.sh`.
+  Старая форма с префиксом тоже валидна —
   `SVDIR=/data/data/com.termux/files/usr/var/service sv status midcap-bot midcap-screener`.
 - Статус: `... sv status midcap-bot midcap-screener`.
 - Рестарт: `... sv restart midcap-bot` / `... sv restart midcap-screener`.
 - Рестарт вызывать **отдельной командой** (не в одной строке с `sleep`/проверками):
   runsv убивает процессную группу, и хвост команды может умереть от SIGTERM.
+- Автозапуск после перезагрузки устройства: `~/.termux/boot/00-start-services.sh`
+  (его выполняет Termux:Boot) — берёт wake-lock, ждёт proot-контейнер, поднимает
+  runsvdir, если его нет, и пишет статус сервисов в `~/.termux/boot/boot.log`.
+  Старые `start-linux.sh` / `start_bot.sh` убраны в `~/.termux/boot-disabled/`
+  (первый открывал мёртвый интерактивный proot, второй — устаревший dry-run скринер).
 - Где живые логи:
   - бот/исполнитель → `logs/bot.log` (heartbeat каждую минуту);
   - скринер → svlogd: `/data/data/com.termux/files/usr/var/service/midcap-screener/log/main/current`
