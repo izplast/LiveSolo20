@@ -33,6 +33,20 @@ def test_backoff_bounds():
     print("test_backoff_bounds OK")
 
 
+def test_giveup_budget_covers_transient_outage():
+    """Бюджет реконнектов должен переживать реальные обрывы сети.
+
+    16.11 14:31–14:55 и 17.11 05:49–06:09: связь пропадала на ~90 с, и при
+    пороге в 5 попыток процесс успевал выйти и заново засеять историю
+    (~8 мин) — хотя следующая попытка уже проходила. Сумма пауз между
+    попытками не должна быть меньше 10 минут.
+    """
+    total = sum(ws_backoff_delay(a) for a in range(1, WS_RECONNECT_MAX_ATTEMPTS))
+    assert total >= 600, total
+    print(f"test_giveup_budget_covers_transient_outage OK ({total:.0f} с пауз "
+          f"на {WS_RECONNECT_MAX_ATTEMPTS} попыток)")
+
+
 async def _run_exhausted():
     s = ls.MidcapScreener(dry_run=True)
     s.symbols = []
@@ -66,5 +80,6 @@ def test_reconnect_exhausted():
 
 if __name__ == "__main__":
     test_backoff_bounds()
+    test_giveup_budget_covers_transient_outage()
     test_reconnect_exhausted()
     print("POINT 2 OK")

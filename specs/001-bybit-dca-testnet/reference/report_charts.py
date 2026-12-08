@@ -235,9 +235,7 @@ def render_equity_svg(closed: Iterable, title: str = "",
     zero_y = map_y(0.0, eq_min, eq_max, margin["t"] + panel_h, margin["t"])
 
     dd_max = max(v for _, v in dd) if dd else 0.0
-    dd_pad = dd_max * 0.1 if dd_max else 1.0
     dd_top = mid + gap // 2
-    dd_bottom = height - margin["b"]
 
     out = [svg_header(width, height),
            '  <rect width="100%" height="100%" fill="#ffffff"/>\n']
@@ -340,7 +338,7 @@ def render_equity_multi_svg(series: Sequence[tuple[str, Sequence[tuple[int, floa
     out.append(f'  <line x1="{x0}" y1="{map_y(0.0)}" x2="{x1}" y2="{map_y(0.0)}" '
                f'stroke="#ccc" stroke-width="1" stroke-dasharray="3 3"/>\n')
 
-    for i, (label, pts) in enumerate(series):
+    for i, (_label, pts) in enumerate(series):
         color = _SERIES_COLORS[i % len(_SERIES_COLORS)]
         line = " ".join(f"{map_x(ts)},{map_y(v)}" for ts, v in pts)
         out.append(f'  <polyline points="{line}" fill="none" stroke="{color}" '
@@ -474,7 +472,7 @@ def render_hist_svg(bins: Sequence[dict], title: str = "",
     n = len(rows)
     slot = (x1 - x0) / n
     bar_w = max(6.0, slot * 0.72)
-    for i, (lo, hi, cnt) in enumerate(rows):
+    for i, (lo, _hi, cnt) in enumerate(rows):
         cx = x0 + slot * i + slot / 2
         bx0 = round(cx - bar_w / 2)
         by = y_px(cnt)
@@ -582,7 +580,7 @@ class Canvas:
 
     def polyline(self, pts: Sequence[tuple[int, int]],
                  c: tuple[int, int, int]) -> None:
-        for a, b in zip(pts, pts[1:]):
+        for a, b in zip(pts, pts[1:], strict=False):
             self.line(*a, *b, c)
 
     def save(self) -> bytes:
@@ -799,7 +797,7 @@ def render_metrics_png(results: Sequence[dict], metric: str = "total_pnl",
     n = len(rows)
     slot = (x1 - x0) / n
     bar_w = max(6, round(slot * 0.62))
-    for i, label, v in rows:
+    for i, _label, v in rows:
         cx = round(x0 + slot * i + slot / 2)
         bx0 = cx - bar_w // 2
         by = m_y(v)

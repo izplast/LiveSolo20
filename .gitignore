@@ -16,3 +16,12 @@ opencode.jsonc*
 data/midcap_universe.json
 data/prefix_report.json
 tests/_tmp_*.json
+
+# Секреты и ключи — только вне репо (/root/.bybit_demo_env, chmod 600)
+.env
+.env.*
+*.pem
+*.key
+*_env
+secrets*
+

@@ -228,7 +228,6 @@ def pbo_cscv(perf_matrix: np.ndarray | pd.DataFrame,
 
     half = s // 2
     all_combos = list(itertools.combinations(range(s), half))
-    total = len(all_combos) // 2  # симметрия: каждая пара (IS, OOS) дублируется
     # deduplicate симметрии: берём только половину
     # itertools даёт все сочетания; пары A и complement дают дубль — оставим уникальные по frozenset
     uniq = []
@@ -427,7 +426,7 @@ def walk_forward_metrics_for_combo(trades: pd.DataFrame,
     avg_oos = float(np.nanmean(arr))
     # efficiency = mean(OOS / IS) где IS>0
     eff_vals = []
-    for a, b in zip(is_sr_list, oos_sr_list):
+    for a, b in zip(is_sr_list, oos_sr_list, strict=False):
         if not np.isnan(a) and not np.isnan(b) and a > 0:
             eff_vals.append(b / a)
     eff = float(np.nanmean(eff_vals)) if eff_vals else np.nan

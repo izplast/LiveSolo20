@@ -40,7 +40,7 @@ import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timezone, tzinfo
 from pathlib import Path
 from typing import Any
 
@@ -320,7 +320,7 @@ def candidates_new(ser1: TFSeries, ser5: TFSeries, cfg: dict, *,
     # Окно свежести действует всегда: после долгого простоя/рестарта state
     # может отставать на часы, и без cap мы бы выплюнули пачку старых баров.
     fresh_from = max(last_seen_ms, now_ms - FRESH_SEC * 1000)
-    for i, side, atr in zip(idx, sides_arr, atr_arr):
+    for i, side, atr in zip(idx, sides_arr, atr_arr, strict=False):
         i = int(i)
         ts = int(ser1.ts[i])
         if ts <= fresh_from:
@@ -428,6 +428,7 @@ def _df(bars: list[list]):
 
 
 def _ky(ms: int) -> str:
+    tz: tzinfo
     try:
         from zoneinfo import ZoneInfo
         tz = ZoneInfo("Europe/Kyiv")

@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import executor as E
-from exit_fake import make_bot, cyc, check
+from exit_fake import make_bot  # check определён ниже, в этом файле
 
 FAILS = 0
 
@@ -117,7 +117,6 @@ def test_state_restores_offset():
                 "diagnostics": {"natr": 1.0, "adx": 30, "di_spread": 40}}})
             all_lines.append(line)
         write_journal_lines(journal_path, all_lines)
-        full_size = os.path.getsize(journal_path)
 
         # Вычисляем offset после первых 3-х строк
         offset_after_3 = sum(len(line) + 1 for line in all_lines[:3])  # +1 для \n

@@ -231,12 +231,12 @@ def render_table(rows: list[tuple[str, dict]]) -> str:
         cells.append(vals)
         for i, v in enumerate(vals):
             widths[i] = max(widths[i], len(v))
-    lines = ["  " + "  ".join(h.ljust(w) for h, w in zip(hdr, widths))]
+    lines = ["  " + "  ".join(h.ljust(w) for h, w in zip(hdr, widths, strict=False))]
     lines.append("  " + "  ".join("-" * w for w in widths))
     for vals in cells:
         lines.append("  " + "  ".join(
             v.ljust(w) if i in (0,) else v.rjust(w)
-            for i, (v, w) in enumerate(zip(vals, widths))))
+            for i, (v, w) in enumerate(zip(vals, widths, strict=False))))
     return "\n".join(lines)
 
 

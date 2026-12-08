@@ -38,10 +38,11 @@ CSV: одна строка на свечу, заголовок с колонка
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import argparse
 import importlib.util
 import json
-import math
 import os
 import sys
 import tempfile
@@ -376,7 +377,7 @@ def fetch_universe(top_n: int, required_leverage: float,
 
     ranked = sorted(turnover.items(), key=lambda kv: kv[1], reverse=True)
     selected: list[str] = []
-    for i, (symbol, turn) in enumerate(ranked):
+    for i, (symbol, _turn) in enumerate(ranked):
         if i < skip_top_volume:
             continue
         info = mainnet.get(symbol)
@@ -408,7 +409,7 @@ def read_csv(path: str, start_ms: int | None, end_ms: int | None) -> list[list]:
         ts_col = next((c for c in ("ts", "start", "time") if c in cols), None)
         if ts_col is None:
             raise ValueError(f"CSV должен содержать колонку ts/start/time, есть: {sorted(cols)}")
-        for line in cols:  # нормализация открытых имён
+        for _line in cols:  # нормализация открытых имён
             pass
         for raw in reader:
             ts = int(float(raw[ts_col].strip()))
@@ -511,7 +512,7 @@ class Backtest:
         slow_bucket = slow_tf_minutes * 60_000
         slow_ptr = 0
         for row in rows:
-            ts, o, h, l, c = row[0], row[1], row[2], row[3], row[4]
+            ts, o = row[0], row[1]
             # старшие свечи, закрывшиеся к этому моменту: свеча [b, b+bucket)
             # закрыта только когда текущая минута >= b + bucket
             while slow_ptr < len(slow) and slow[slow_ptr][0] + slow_bucket <= ts:
@@ -659,7 +660,7 @@ class Backtest:
                 else cyc.avg_entry + per_qty)
 
     def _update_cycles(self, row: list, ts: int) -> None:
-        o, h, l, c = row[1], row[2], row[3], row[4]
+        h, l, c = row[2], row[3], row[4]
         eps = 1e-9
         for cyc in list(self.open):
             p = self.p
@@ -805,7 +806,7 @@ def duration_histogram(closed: Sequence, bins: int = 10) -> list[dict]:
     if not closed or bins < 1:
         return []
     durations = [float(c.duration_minutes) for c in closed]
-    lo_all, hi_all = 0.0, max(durations)
+    hi_all = max(durations)
     if hi_all <= 0:
         return [{"lo": 0.0, "hi": 0.0, "count": len(durations)}]
     step = hi_all / bins

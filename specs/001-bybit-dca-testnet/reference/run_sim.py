@@ -444,7 +444,7 @@ def cmd_live(args) -> int:
                     if stalls >= 60:
                         raise SystemExit(
                             f"стакан не приходит {stalls * (args.interval + 2):.0f} c подряд — "
-                            "останавливаю зависший прогон")
+                            "останавливаю зависший прогон") from None
                     continue
                 stalls = 0
                 books.append(book)

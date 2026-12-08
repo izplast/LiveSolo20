@@ -36,7 +36,8 @@ from __future__ import annotations
 import importlib.util
 import os
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 _DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -54,11 +55,17 @@ def _load_sibling(name: str):
 
 
 backtest = _load_sibling("backtest")
-DcaParams = backtest.DcaParams
+if TYPE_CHECKING:  # для mypy: класс, а не динамический алиас
+    from backtest import DcaParams
+else:
+    DcaParams = backtest.DcaParams
 
 resilience = _load_sibling("resilience")
 notifier = _load_sibling("notifier")
-TelegramParams = notifier.TelegramParams
+if TYPE_CHECKING:
+    from notifier import TelegramParams
+else:
+    TelegramParams = notifier.TelegramParams
 
 # Значения по умолчанию DcaParams для ключей, которых нет в конфиге бота.
 DEFAULTS = {

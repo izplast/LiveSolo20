@@ -15,11 +15,11 @@ import executor as E
 
 dca = bot_config.read_dca_section("config/config.yml")
 p = bot_config.dca_params_from_config(dca)
-check("config: steps=1 (два уровня B)", p.max_docups == 1, p.max_docups)
+check("config: steps=0 (один вход)", p.max_docups == 0, p.max_docups)
 check("config: short_dca_enabled=false",
       dca.get("short_dca_enabled") is False, dca)
-check("config: лестница B = 60 USDT",
-      abs(E.planned_ladder_notional(p) - 60.0) < 1e-9,
+check("config: лестница B = 20 USDT",
+      abs(E.planned_ladder_notional(p) - 20.0) < 1e-9,
       E.planned_ladder_notional(p))
 
 now = int(time.time() * 1000)
@@ -44,14 +44,14 @@ check("short: после входа нет DCA-ордера",
 
 long = cyc(side="Buy", qty=1.0, avg_entry=100.0, natr=1.0)
 plan_long = bot._build_stop_plan(long, 100.0, 1.0)
-check("long: один уровень DCA", plan_long and len(plan_long["levels"]) == 1,
+check("long: нет уровней DCA", plan_long and plan_long["levels"] == [],
       plan_long)
 long["stop_level"] = plan_long["stop_level"]
 long["tp_link"] = None
 long["so_link"] = None
 long["so_seq"] = 0
 bot._after_position_change(long, now)
-check("long: DCA-ордер выставлен",
-      bool([k for k in long["links"] if "_so1" in k]), long["links"])
+check("long: DCA-ордер не выставлен",
+      not [k for k in long["links"] if "_so" in k], long["links"])
 
 print("SHORT_NO_DCA OK")

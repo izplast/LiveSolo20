@@ -9,7 +9,6 @@
 
 Запуск:  python3 tests/test_stop_rearm_34040.py   (код 0 = ок)
 """
-import inspect
 import os
 import sys
 import time
@@ -18,7 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import executor as E
-from exit_fake import FakeClient, cyc, check
+from exit_fake import FakeClient, cyc  # check определён ниже, в этом файле
 
 FAILS = 0
 

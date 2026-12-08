@@ -24,7 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import executor as E
-from exit_fake import FakeClient, make_bot, cyc, check
+from exit_fake import FakeClient, cyc  # check определён ниже, в этом файле
 
 FAILS = 0
 

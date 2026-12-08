@@ -1,5 +1,5 @@
 """Item 1: рестарт с открытой позицией без стопа -> stop_armed + stopLoss == stop_level."""
-from exit_fake import FakeClient, FakeJournal, make_bot, cyc, check
+from exit_fake import FakeClient, make_bot, cyc, check
 
 client = FakeClient()
 bot = make_bot(client)

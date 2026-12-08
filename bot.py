@@ -8,6 +8,7 @@ if __name__ != "__main__":
     import importlib.util
     ref_path = Path(__file__).parent / "specs/001-bybit-dca-testnet/reference/bot.py"
     spec = importlib.util.spec_from_file_location("_ref_bot", str(ref_path))
+    assert spec and spec.loader, "reference/bot.py не найден"
     _ref = importlib.util.module_from_spec(spec)
     sys.modules["_ref_bot"] = _ref
     # ensure pricing etc. found
@@ -23,7 +24,10 @@ else:
     # Daemon for prompt: keep alive and launch executor.
     # Проброс --live: `python3 bot.py --live` -> `executor.py --live`
     # (иначе watchdog рестартом скидывал бы live-бота в paper).
-    import time, logging, subprocess, sys
+    import time
+    import logging
+    import subprocess
+    import sys
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", handlers=[logging.FileHandler("logs/bot_live.log"), logging.StreamHandler()])
     log = logging.getLogger("bot")
     _extra = ["--live"] if "--live" in sys.argv else []

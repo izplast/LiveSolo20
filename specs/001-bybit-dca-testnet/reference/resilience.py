@@ -22,15 +22,23 @@ HTTP-слой бросает ResponseError(status, ...) для 5xx/429; default_
 распознаёт их наравне с ConnectionError/TimeoutError/OSError. Любое другое
 исключение не ретраится и всплывает как есть.
 
+Предохранитель считает сбоями только ретраибельные ошибки (сеть, 5xx/429).
+Детерминированный отказ бизнес-логики (Bybit 10001 «Qty invalid», 110017
+и т.п.) означает, что API жив, поэтому он не приближает размыкание, а
+сбрасывает счётчик. Для аварийного выхода из позиции есть обход
+`ResilientCaller.bypass_breaker()`: разомкнутый предохранитель не должен
+запрещать reduce-only закрытие.
+
 Запуск проверок:
     python3 specs/001-bybit-dca-testnet/reference/test_resilience.py
 """
 
 from __future__ import annotations
 
+import contextlib
 import random
 import time
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterator
 
 
 class CircuitOpenError(Exception):
@@ -204,32 +212,64 @@ class ResilientCaller:
         self.breaker = breaker or CircuitBreaker()
         self.max_attempts = max_attempts
         self._sleep = sleep
+        self._bypass = False
+
+    @contextlib.contextmanager
+    def bypass_breaker(self) -> Iterator[None]:
+        """Пропустить вызовы мимо предохранителя (аварийное закрытие).
+
+        Предохранитель защищает API от долбёжки при сбоях, но у аварийного
+        выхода из позиции приоритет выше: разомкнутый breaker не должен
+        запрещать reduce-only закрытие, иначе позиция остаётся голой.
+        """
+        prev = self._bypass
+        self._bypass = True
+        try:
+            yield
+        finally:
+            self._bypass = prev
 
     def call(self, fn: Callable[[], Any],
              retryable: Callable[[BaseException], bool] | None = None,
-             max_attempts: int | None = None) -> Any:
+             max_attempts: int | None = None,
+             bypass: bool = False) -> Any:
         """Выполнить fn() с ретраями. Возвращает результат или бросает
-        CircuitOpenError / MaxRetriesError / исходное исключение."""
+        CircuitOpenError / MaxRetriesError / исходное исключение.
+
+        bypass=True (или контекст bypass_breaker) — вызов идёт мимо
+        предохранителя: ни allow_request, ни учёт сбоев не применяются.
+        """
         retryable = retryable or default_retryable
         attempts = max_attempts if max_attempts is not None else self.max_attempts
+        skip_breaker = bypass or self._bypass
         attempt = 0
         while True:
-            if not self.breaker.allow_request():
+            if not skip_breaker and not self.breaker.allow_request():
                 raise CircuitOpenError(
                     f"предохранитель {self.breaker.state}: запрос отклонён")
             try:
                 result = fn()
-                self.breaker.record_success()
+                if not skip_breaker:
+                    self.breaker.record_success()
                 return result
             except CircuitOpenError:
                 raise
             except Exception as exc:  # noqa: BLE001
+                if skip_breaker:
+                    # Аварийный режим: состояние предохранителя не трогаем.
+                    raise
+                if not retryable(exc):
+                    # Детерминированный отказ (например Bybit 10001
+                    # «Qty invalid»): API ответил, значит контур жив.
+                    # Считать это сбоем нельзя — раньше пять таких отказов
+                    # подряд размыкали предохранитель, и аварийное закрытие
+                    # позиции получало «предохранитель open: запрос отклонён».
+                    self.breaker.record_success()
+                    raise
                 self.breaker.record_failure()
                 if self.breaker.state == "open":
                     raise CircuitOpenError(
                         f"предохранитель открыт после ошибки: {exc}") from exc
-                if not retryable(exc):
-                    raise
                 attempt += 1
                 if attempt >= attempts:
                     raise MaxRetriesError(

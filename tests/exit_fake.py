@@ -136,6 +136,7 @@ def make_bot(client=None, **kw):
     bot.trail_trigger, bot.trail_step = 1.5, 0.5
     bot.exit_retry_delays = ()
     bot.exit_maker_enabled, bot.exit_maker_timeout_sec = True, 15.0
+    bot.entry_maker_enabled, bot.entry_maker_timeout_sec = False, 60.0
     bot.max_exit_slippage_pct, bot.exit_force_after_sec = 0.5, 180.0
     bot.max_signal_age = 0  # по умолчанию выключен в фейках: сигналы «старые»
     # Сторож API: в фейках выключен (вход не блокируется, журнал не троттлится).

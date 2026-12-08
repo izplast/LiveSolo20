@@ -1,5 +1,5 @@
 """Item 2: пробитый стоп -> ровно один маркет reduceOnly, без постановки на биржу."""
-from exit_fake import FakeClient, FakeJournal, make_bot, cyc, check
+from exit_fake import FakeClient, make_bot, cyc, check
 
 # --- breached stop: докупка подняла stop_level выше mark ---
 client = FakeClient()

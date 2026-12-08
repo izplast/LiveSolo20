@@ -10,7 +10,6 @@
 import asyncio
 import os
 import sys
-import time
 from datetime import datetime, timezone, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

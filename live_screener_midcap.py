@@ -34,7 +34,7 @@ import sys
 import time
 from collections import deque, Counter, defaultdict
 from dataclasses import dataclass
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -128,10 +128,26 @@ DEFAULT_CONFIG_PATH = "config/config.yml"
 WS_CHUNK_SIZE = 10
 WS_PING_INTERVAL = 15
 WS_PONG_TIMEOUT = 20
+# Таймаут рукопожатия. Удачные подключения занимают 1–2 с, так что значение
+# не узкое место: провалы упирались в него целиком (ровно open_timeout).
+WS_OPEN_TIMEOUT = 15
+# Задержка happy eyeballs при подключении. Без неё asyncio перебирает адреса
+# из getaddrinfo ПОСЛЕДОВАТЕЛЬНО и переходит к следующему только по OSError:
+# зависший connect съедает весь open_timeout, до рабочих адресов дело не
+# доходит. stream.bybit.com отдаёт 8 адресов IPv6 раньше первого IPv4
+# (10 резолвов из 10), поэтому мёртвый IPv6-путь = 100% провалов, каждый
+# ровно open_timeout. 17.11 06:31–06:49 так прошло 19 попыток подряд, пока
+# REST по IPv4-only хосту работал всё это время. С happy eyeballs адреса
+# пробуются веером: неотвечающий стоит 0.25 с, а не весь бюджет.
+WS_HAPPY_EYEBALLS_DELAY = 0.25
 
 # Порог паузы между тактами монитора: больше — процесс был заморожен
 # (Android wake-lock/doze), пишем process_stall для последующего разбора.
 PROCESS_STALL_GAP_SEC = 30.0
+# Дольше этого — процесс стоит, а не «думает» (наблюдаемый максимум в боте —
+# 199 с). Выходим кодом 1: runsv поднимет чистый процесс, а зависший скринер
+# всё равно не выдаёт сигналов.
+PROCESS_STALL_EXIT_SEC = 300.0
 # Догон истории после неудачного seed (DNS/429/таймауты на старте). Без него
 # символ остаётся слепым до 22 закрытых 15m-баров (~5.5ч), потому что 15m
 # история приходит только по WS. Батч ограничивает залп запросов, бэкофф —
@@ -153,6 +169,23 @@ def log(msg: str):
         return
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     print(f"[{ts}] {msg}", flush=True)
+
+
+def _peer_label(ws) -> str:
+    """Куда реально село соединение — видно, IPv4 или IPv6 выиграл гонку.
+
+    Нужен для разбора обрывов: пока в логе только URL, невозможно понять,
+    какой путь (v4/v6) обслуживает поток и не деградировал ли он.
+    """
+    try:
+        peer = ws.transport.get_extra_info("peername")
+    except Exception:  # noqa: BLE001 — диагностика не должна ронять подключение
+        return "адрес ?"
+    if not peer:
+        return "адрес ?"
+    fam = "IPv6" if len(peer) == 4 else "IPv4"
+    return f"{fam} {peer[0]}"
+
 
 # ---------------------------------------------------------------------------
 # Bybit REST helpers (скопированы из reference/screener.py)
@@ -311,9 +344,10 @@ def fetch_coingecko_ranked(limit: int = 600) -> List[dict]:
     per_page = 250
     page = 1
     while len(out) < limit:
-        need = min(per_page, limit - len(out))
         rows = cg_fetch_with_retry(
-            lambda: _cg_get("/coins/markets", {
+            # page привязан как аргумент по умолчанию: замыкание на переменную
+            # цикла читало бы её в момент вызова, а не создания
+            lambda page=page: _cg_get("/coins/markets", {
                 "vs_currency": "usd",
                 "order": "market_cap_desc",
                 "per_page": per_page,
@@ -412,14 +446,15 @@ def build_prefix_report(ranked: List[dict], tradable: Dict[str, dict]) -> List[d
         norm, raw = normalize_bybit_base(bsym)
         if raw == norm and bsym not in NUMERIC_TICKERS:
             continue
-        base, cid, rank, resolved = resolve_bybit_base(bsym, cg_rank, cg_id, cg_by_id)
+        pbase, pcid, prank, presolved = resolve_bybit_base(
+            bsym, cg_rank, cg_id, cg_by_id)
         rows.append({
             "symbol": bsym,
-            "base": base,
+            "base": pbase,
             "raw": raw,
-            "cg_id": cid,
-            "rank": rank,
-            "resolved": resolved,
+            "cg_id": pcid,
+            "rank": prank,
+            "resolved": presolved,
         })
     rows.sort(key=lambda r: (r["rank"] is None, r["rank"] or 0, r["symbol"]))
     return rows
@@ -542,14 +577,15 @@ def build_midcap_universe(rank_start: int = MIDCAP_START, rank_end: int = MIDCAP
     out_of_range: set[str] = set()  # базовый токен есть в CG, но ранг вне [rank_start, rank_end]
     for bsym in tradable:
         norm, raw = normalize_bybit_base(bsym)
-        matched_base, _cid, rank, _resolved = resolve_bybit_base(bsym, cg_rank, cg_id, cg_by_id)
-        if rank is not None:
-            if rank_start <= rank <= rank_end:
+        matched_base, _cid, rank5, _resolved = resolve_bybit_base(
+            bsym, cg_rank, cg_id, cg_by_id)
+        if rank5 is not None:
+            if rank_start <= rank5 <= rank_end:
                 if bsym not in seen_bybit:
-                    matched.append((rank, bsym, matched_base))
+                    matched.append((rank5, bsym, matched_base))
                     seen_bybit.add(bsym)
                     if raw != norm:
-                        prefix_matched.append((rank, bsym, norm))
+                        prefix_matched.append((rank5, bsym, norm))
             else:
                 out_of_range.add(bsym)
 
@@ -662,7 +698,8 @@ def volume_ratio(klines: List[List[Any]], lookback: int = 20) -> float | None:
 def compute_uhlo(klines: List[List[Any]], length: int = 15) -> dict | None:
     if len(klines) < 15:
         return {"highs": 0.0, "lows": 0.0}
-    unreached_highs, unreached_lows = [], []
+    unreached_highs: List[float] = []
+    unreached_lows: List[float] = []
     u_highs = u_lows = 0.0
     for k in klines:
         h = float(k[2])
@@ -691,7 +728,8 @@ def compute_uhlo_last3(klines: List[List[Any]], length: int = 15) -> tuple:
     n = len(klines)
     if n < 3:
         return (None, None, None)
-    unreached_highs, unreached_lows = [], []
+    unreached_highs: List[float] = []
+    unreached_lows: List[float] = []
     states: List[dict] = []
     for idx, k in enumerate(klines):
         h = float(k[2])
@@ -1140,9 +1178,6 @@ class MidcapScreener:
         if added:
             log(f"universe refresh: +{len(added)} -{len(removed)} символов, "
                 f"пул был {len(old_set)}, станет {len(new_set)}")
-            min_1m = min_history_1m(self.natr_period, self.uhlo_length)
-            min_15m = min_history_15m(self.uhlo_length_15m)
-            sem = asyncio.Semaphore(self.concurrency)
 
             async def seed_one(sym: str):
                 try:
@@ -1443,8 +1478,9 @@ class MidcapScreener:
             }
             if diagnostics:
                 sig_payload["diagnostics"] = diagnostics
-            self.journal.write("signal_sent", signal=sig_payload,
-                               screener=SOURCE)
+            if self.journal is not None:
+                self.journal.write("signal_sent", signal=sig_payload,
+                                   screener=SOURCE)
             # Кулдаун ставится только после фактической отправки сигнала:
             # снапшот/оценка символа больше не «съедают» окно кулдауна.
             self.last_signal_ts[sig.symbol] = sig.ts_ms
@@ -1574,11 +1610,11 @@ class MidcapScreener:
         while not self._stop.is_set():
             try:
                 log(f"WS подключение: {ws_url} (попытка {attempt+1})")
-                async with websockets.connect(ws_url, ping_interval=None, open_timeout=10, close_timeout=5, max_queue=2048) as ws:
+                async with websockets.connect(ws_url, ping_interval=None, open_timeout=WS_OPEN_TIMEOUT, close_timeout=5, max_queue=2048, happy_eyeballs_delay=WS_HAPPY_EYEBALLS_DELAY) as ws:
                     attempt = 0
                     self._reconnect_attempts = 0
                     self._ws_connected.set()
-                    log(f"WS подключен: {ws_url}, подписка на {len(self.symbols)} символов x2 интервала...")
+                    log(f"WS подключен: {ws_url} ({_peer_label(ws)}), подписка на {len(self.symbols)} символов x2 интервала...")
                     await self._subscribe_chunks(ws)
                     # часы stale-watchdog начинают тикнуть с момента завершения подписки
                     # (ждём первые confirm=kline.1), а не со старта процесса.
@@ -1598,7 +1634,8 @@ class MidcapScreener:
                             try:
                                 raw = await asyncio.wait_for(ws.recv(), timeout=WS_PONG_TIMEOUT + WS_PING_INTERVAL)
                             except asyncio.TimeoutError:
-                                raise RuntimeError("WS таймаут — нет сообщений дольше лимита")
+                                raise RuntimeError(
+                                    "WS таймаут — нет сообщений дольше лимита") from None
                             # обработка
                             if isinstance(raw, bytes):
                                 raw = raw.decode("utf-8", errors="ignore")
@@ -1625,8 +1662,9 @@ class MidcapScreener:
                     self._fatal_reason = "ws_reconnect_exhausted"
                     self._exit_code = 1
                     try:
-                        self.journal.write(
-                            "ws_reconnect_exhausted",
+                        if self.journal is not None:
+                            self.journal.write(
+                                "ws_reconnect_exhausted",
                             attempts=self._reconnect_attempts,
                             max_attempts=WS_RECONNECT_MAX_ATTEMPTS,
                             delay_max_sec=WS_RECONNECT_MAX_DELAY,
@@ -1716,7 +1754,7 @@ class MidcapScreener:
                         color = "none"
                     trend_ok = color in ("green", "red")
                     if natr_pass and not trend_ok:
-                        return (None, (sym, self.rank_map.get(sym, 0), float(natr)), True)
+                        return (None, (sym, self.rank_map.get(sym, 0), float(natr or 0.0)), True)
                     if natr_pass and trend_ok:
                         side = "Buy" if color == "green" else "Sell"
                         last_ts = self.last_signal_ts.get(sym)
@@ -1760,6 +1798,10 @@ class MidcapScreener:
         now — time.monotonic() на входе такта. Если с прошлого такта прошло
         больше PROCESS_STALL_GAP_SEC, пишем событие process_stall в журнал и
         WARNING в лог: по нему видно, помог ли wake-lock.
+
+        Пауза больше PROCESS_STALL_EXIT_SEC — стойка: просим корректный выход
+        кодом 1 (`_stop`), runsv поднимает процесс заново. Выход через общий
+        `finally` даёт дописать CSV/Timeline и отчёт.
         """
         last = self._last_monitor_tick
         self._last_monitor_tick = now
@@ -1770,6 +1812,17 @@ class MidcapScreener:
             gap_sec = round(gap, 1)
             if self.journal:
                 self.journal.write("process_stall", gap_sec=gap_sec)
+            if gap > PROCESS_STALL_EXIT_SEC:
+                if self.journal:
+                    self.journal.write("process_stall_exit", gap_sec=gap_sec,
+                                       threshold_sec=PROCESS_STALL_EXIT_SEC)
+                self._fatal_reason = "process_stall_exit"
+                self._exit_code = 1
+                log(f"CRITICAL process_stall: пауза монитора {gap:.1f} с "
+                    f"> {PROCESS_STALL_EXIT_SEC:.0f} с — процесс завис, "
+                    f"выход код 1")
+                self._stop.set()
+                return gap
             log(f"WARNING process_stall: пауза монитора {gap:.1f} с "
                 f"(> {PROCESS_STALL_GAP_SEC:.0f} с)")
             return gap
@@ -1795,15 +1848,26 @@ class MidcapScreener:
             natr_no_trend, natr_total = self._snapshot_timeline_state()
             # Stale-watchdog: если давно нет confirm=kline.1 — фатальный выход,
             # runsv перезапустит процесс. Проверка в таймере, не в WS-цикле.
+            #
+            # Только пока соединение ЖИВО: молчащий сокет и потерянные
+            # подписки ловятся здесь (recv-таймаут их не видит — ping/pong
+            # идут). Когда связи нет, восстановлением занимается _ws_loop,
+            # и выход по stale только отбирал бы у него попытки: 17.11
+            # 05:49–06:09 пять реконнектов упирались в порог, процесс
+            # рестартовал и ~8 мин заново засеивал историю, хотя следующая
+            # попытка проходила успешно.
             now_ms = int(time.time() * 1000)
-            if self._last_kline1_confirm_ms is not None and is_stale(
-                self._last_kline1_confirm_ms, now_ms, self.stale_exit_sec
-            ):
+            silent = (self._ws_connected.is_set()
+                      and self._last_kline1_confirm_ms is not None
+                      and is_stale(self._last_kline1_confirm_ms, now_ms,
+                                   self.stale_exit_sec))
+            if silent:
                 self._fatal_reason = "ws_stale_exit"
                 self._exit_code = 1
                 try:
-                    self.journal.write(
-                        "ws_stale_exit",
+                    if self.journal is not None:
+                        self.journal.write(
+                            "ws_stale_exit",
                         last_confirm_ms=self._last_kline1_confirm_ms,
                         now_ms=now_ms,
                         stale_sec=self.stale_exit_sec,
@@ -1906,7 +1970,6 @@ class MidcapScreener:
                     # синтетическое обновление кэшей
                     for sym in self.symbols:
                         dq = self.klines_cache.get(sym)
-                        dq15 = self.klines_cache_15m.get(sym)
                         if dq is None or len(dq)==0:
                             continue
                         last_close = float(dq[-1][4])
@@ -2004,7 +2067,7 @@ class MidcapScreener:
         log(f"[{now_dt}] Итог {len(self.signals)} сигнал(ов) за {(time.time()-self.start_ts)/3600:.2f}ч")
         if self.timeline_rows:
             log(f"Timeline записей: {len(self.timeline_rows)}, файл: {self.timeline_path}")
-            no_trend_counter = Counter()
+            no_trend_counter: Counter[str] = Counter()
             for row in self.timeline_rows:
                 for item in row.get("natr_no_trend", []):
                     m = re.match(r"#\d+([A-Z0-9]+)", item)
@@ -2037,7 +2100,7 @@ class MidcapScreener:
 
         # Коридоры ранга — динамические от rank_start..rank_end (были
         # захардкожены 100-300/301-500/501-700 и молча теряли хвост пула).
-        buckets = defaultdict(int)
+        buckets: defaultdict[str, int] = defaultdict(int)
         lo, hi = self.rank_start, self.rank_end
         span = max(1, hi - lo + 1)
         bounds = [lo + span * i // 3 for i in range(4)]
@@ -2105,7 +2168,8 @@ def resolve_natr_thresholds(args, cfg: dict) -> Tuple[float, float]:
     try:
         natr_min, natr_max = float(min_raw), float(max_raw)
     except (TypeError, ValueError):
-        raise SystemExit(f"некорректные NATR-пороги: {min_raw!r}..{max_raw!r}")
+        raise SystemExit(
+            f"некорректные NATR-пороги: {min_raw!r}..{max_raw!r}") from None
     if natr_min > natr_max:
         raise SystemExit(f"некорректные NATR-пороги: min={natr_min} > max={natr_max}")
     return natr_min, natr_max

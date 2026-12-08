@@ -35,7 +35,7 @@ import json
 import os
 import random
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Sequence
 
 _DIR = os.path.dirname(os.path.abspath(__file__))

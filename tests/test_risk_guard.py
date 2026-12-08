@@ -12,7 +12,6 @@
 
 Запуск:  python3 tests/test_risk_guard.py   (код 0 = ок)
 """
-import json
 import os
 import sys
 import time
@@ -21,7 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import executor as E
-from exit_fake import make_bot, cyc, check
+from exit_fake import make_bot  # check определён ниже, в этом файле
 
 FAILS = 0
 
@@ -114,15 +113,15 @@ def test_three_stops_then_pause():
     bot.risk_last_reset_date = _utc_date_hour(int(time.time() * 1000), 0)
 
     # 3 стопа подряд
-    for i in range(3):
+    for _i in range(3):
         _closed_cycle(bot, pnl=-0.5, reason="exchange_sl")
     check("счётчик стопов = 3", bot.risk_consecutive_stops == 3,
           f"got {bot.risk_consecutive_stops}")
     check("пауза включена", bot.risk_paused_until > 0,
           f"paused_until={bot.risk_paused_until}")
 
-    # новый сигнал должен быть заблокирован
-    sig = _make_signal()
+    # новый сигнал должен быть заблокирован (проверяем условие блокировки:
+    # стоп-счётчик сработал и пауза ещё не истекла)
     #'émulirovannaya проверка в _handle_signal
     now = int(time.time() * 1000)
     if bot.risk_paused_until and now < bot.risk_paused_until:
@@ -293,6 +292,71 @@ def test_hard_sl_counts_as_stop():
           f"paused_until={bot.risk_paused_until}")
 
 
+def _risk_bot(max_stops: int = 3):
+    """Свежий бот с включённым гардом и чистым состоянием."""
+    p = E.DcaParams(entry_usdt=20.0, max_docups=1, multiplier=2.0,
+                    stop_pct=2.5, sl_atr_mult=0.0)
+    bot = make_bot(p=p)
+    bot.risk_max_consecutive_stops = max_stops
+    bot.risk_pause_after_stops_min = 120
+    bot.risk_day_reset_utc_hour = 0
+    bot.risk_max_daily_loss_usdt = 999.0
+    bot.risk_consecutive_stops = 0
+    bot.risk_paused_until = 0
+    bot.risk_daily_pnl_usdt = 0.0
+    bot.risk_last_reset_date = _utc_date_hour(int(time.time() * 1000), 0)
+    return bot
+
+
+def _pause_starts(bot):
+    return [kw for n, a, kw in bot.journal.rows
+            if n == "write" and a and a[0] == "risk_pause_started"]
+
+
+def test_pause_rearms_after_expiry():
+    """После истечения паузы гард обязан срабатывать снова.
+
+    Регрессия: `risk_paused_until` не обнуляется (метка живёт в стейте), а
+    условие запуска было `not self.risk_paused_until` — поэтому пауза
+    срабатывала ровно один раз за всё время. В журнале: 1 событие 12.11 при
+    35 сериях по 3 стопа за трое суток.
+    """
+    bot = _risk_bot()
+    for _ in range(3):
+        _closed_cycle(bot, pnl=-0.5, reason="exchange_sl")
+    check("пауза №1 включена", len(_pause_starts(bot)) == 1,
+          len(_pause_starts(bot)))
+
+    # Пауза истекла (в живом боте поле остаётся с прошедшей меткой).
+    bot.risk_paused_until = int(time.time() * 1000) - 1000
+    _closed_cycle(bot, pnl=-0.5, reason="exchange_sl")  # счётчик 4
+
+    starts = _pause_starts(bot)
+    check("после истечения пауза включилась снова", len(starts) == 2,
+          len(starts))
+    check("новая пауза в будущем",
+          bot.risk_paused_until > int(time.time() * 1000),
+          bot.risk_paused_until)
+    if len(starts) == 2:
+        check("серия продолжается (стопов 4)",
+              starts[1].get("consecutive_stops") == 4, starts[1])
+
+
+def test_active_pause_not_extended():
+    """Стоп во время активной паузы не продлевает и не дублирует её."""
+    bot = _risk_bot()
+    for _ in range(3):
+        _closed_cycle(bot, pnl=-0.5, reason="exchange_sl")
+    first = bot.risk_paused_until
+    _closed_cycle(bot, pnl=-0.5, reason="exchange_sl")
+    check("пауза не продлена", bot.risk_paused_until == first,
+          (first, bot.risk_paused_until))
+    check("второго события нет", len(_pause_starts(bot)) == 1,
+          len(_pause_starts(bot)))
+    check("счётчик стопов 4", bot.risk_consecutive_stops == 4,
+          bot.risk_consecutive_stops)
+
+
 def main() -> int:
     global FAILS
     test_three_stops_then_pause()
@@ -301,6 +365,8 @@ def main() -> int:
     test_state_persistence_across_restart()
     test_risk_guard_config_defaults()
     test_hard_sl_counts_as_stop()
+    test_pause_rearms_after_expiry()
+    test_active_pause_not_extended()
     if FAILS:
         print(f"\nFAILED: {FAILS}")
         return 1

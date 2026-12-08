@@ -5,9 +5,7 @@ CoinGecko, префиксы 1000/10000/1000000 -> базовый токен, и�
 Проверка: 1000PEPEUSDT получает rank PEPE (топ-100) и выпадает из пула #100-#2500.
 """
 import sys
-import json
 from pathlib import Path
-from collections import defaultdict
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 

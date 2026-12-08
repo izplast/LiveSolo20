@@ -101,8 +101,9 @@ class Discrepancy:
     message: str
     action: str
     ref_id: str | None = None
-    local: object | None = None
-    exchange: object | None = None
+    # Поле несёт LocalPosition или LocalOrder: точный тип зависит от kind.
+    local: Any = None
+    exchange: Any = None
 
 
 @dataclass

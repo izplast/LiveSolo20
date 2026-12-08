@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import executor as E
-from exit_fake import make_bot, cyc, check
+from exit_fake import make_bot  # check определён ниже, в этом файле
 
 FAILS = 0
 
@@ -66,7 +66,7 @@ def _finalize_with_slippage(bot, side, avg_entry, expected_exit, exit_price,
     bot.cycles[cid] = c
     bot._finalize_close(c, reason)
     # Найти slippage_pct в последнем cycle_closed
-    for n, a, kw in reversed(bot.journal.rows):
+    for n, _a, kw in reversed(bot.journal.rows):
         if n == "cycle_closed":
             return kw.get("slippage_pct")
     return None
@@ -149,6 +149,44 @@ def test_slippage_negative_when_better():
           slip is not None and slip < 0, f"got {slip}")
 
 
+def test_stop_slippage_uses_stop_level_not_tp():
+    """У стопа база — stop_level, хотя tp_price в цикле тоже выставлен.
+
+    Регрессия: раньше бралось `tp_price or stop_level`, поэтому по 264 стопам
+    за 14 дней «проскальзывание» мерилось до тейка (медиана 2.6 %).
+    """
+    p = E.DcaParams(entry_usdt=20.0, max_docups=1, multiplier=2.0,
+                    stop_pct=2.5, sl_atr_mult=0.0)
+    bot = _setup_slip_bot(p)
+
+    # Buy, вход 100, ТП 101.2 (тоже выставлен), стоп 97.5, выход 97.0
+    slip = _finalize_with_slippage(bot, "Buy", 100.0, 97.5, 97.0,
+                                   reason="exchange_sl",
+                                   tp_price=101.2, stop_level=97.5)
+    check("Buy stop при заданном TP: база — стоп, а не тейк",
+          slip is not None and abs(slip - 0.513) < 0.01, f"got {slip}")
+
+    # Sell, вход 100, ТП 98.8, стоп 102.5, выход 103.0
+    slip = _finalize_with_slippage(bot, "Sell", 100.0, 102.5, 103.0,
+                                   reason="exchange_sl",
+                                   tp_price=98.8, stop_level=102.5)
+    check("Sell stop при заданном TP: база — стоп, а не тейк",
+          slip is not None and abs(slip - 0.488) < 0.01, f"got {slip}")
+
+
+def test_no_slippage_without_target_level():
+    """У выходов без целевого уровня (trailing, время) базы нет → None."""
+    p = E.DcaParams(entry_usdt=20.0, max_docups=1, multiplier=2.0,
+                    stop_pct=2.5, sl_atr_mult=0.0)
+    bot = _setup_slip_bot(p)
+
+    for reason in ("trailing", "time_exit", "unknown_exchange"):
+        slip = _finalize_with_slippage(bot, "Buy", 100.0, 99.5, 99.8,
+                                       reason=reason, tp_price=101.2,
+                                       stop_level=97.5)
+        check(f"{reason}: slippage_pct = None", slip is None, f"got {slip}")
+
+
 def main() -> int:
     global FAILS
     test_buy_stop_slippage_positive_when_worse()
@@ -156,6 +194,8 @@ def main() -> int:
     test_sell_stop_slippage_positive_when_worse()
     test_sell_tp_slippage_positive_when_worse()
     test_slippage_negative_when_better()
+    test_stop_slippage_uses_stop_level_not_tp()
+    test_no_slippage_without_target_level()
     if FAILS:
         print(f"\nFAILED: {FAILS}")
         return 1

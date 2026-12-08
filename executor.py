@@ -99,6 +99,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -106,8 +107,8 @@ import sys
 import threading
 import time
 import urllib.parse
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, TYPE_CHECKING
 
 import requests
 
@@ -259,13 +260,15 @@ import bot as rbot  # noqa: E402
 import bot_config  # noqa: E402
 from resilience import (  # noqa: E402
     CircuitBreaker, ExponentialBackoff, ResilientCaller, ResponseError,
-    CircuitOpenError, MaxRetriesError,
 )
 from cycle_journal import CycleJournal  # noqa: E402
 import reconcile as rcon  # noqa: E402
 
 backtest = bot_config.backtest
-DcaParams = backtest.DcaParams
+if TYPE_CHECKING:  # для mypy: класс, а не динамический алиас
+    from backtest import DcaParams
+else:
+    DcaParams = backtest.DcaParams
 effective_step_pct = backtest.effective_step_pct
 effective_stop_pct = backtest.effective_stop_pct
 planned_ladder_notional = backtest.planned_ladder_notional
@@ -275,8 +278,65 @@ logger = _logger
 # Порог паузы между тактами монитора: больше — процесс был заморожен
 # (Android wake-lock/doze), пишем process_stall для последующего разбора.
 PROCESS_STALL_GAP_SEC = 30.0
+# Пауза больше этого порога означает, что процесс не «задумался», а стоит:
+# живой бот так не тормозит (наблюдаемый максимум за 7 дней — 199 с, это
+# голодание proot по CPU). Тогда выходим кодом 1, и runsv поднимает чистый
+# процесс: старт восстанавливает циклы с биржи (`_startup_reconcile`), а
+# стоп/TP к этому моменту уже стоят на бирже. Так зависший процесс не
+# притворяется живым сутками, оставаясь без сопровождения.
+PROCESS_STALL_EXIT_SEC = 300.0
+
+# Сколько живёт кэш тикерной цены символа. Кэш нужен, чтобы не дёргать тикер
+# дважды на один сигнал (_handle_signal + _open_cycle), но «навсегда» он врал:
+# цена запоминалась при первом упоминании символа и больше не обновлялась.
+# Тогда размер входа считался от протухшей цены (наблюдалось до 2.3x номинала:
+# MMT входил на 46 USDT вместо 20), а проверка расхождения цен сравнивала
+# свежую цену скринера с этим же кэшем. 10 с — сигналы приходят не чаще
+# одного в минуту, так что лишних запросов не будет, а цена всегда свежая.
+PRICE_CACHE_TTL_SEC = 10.0
+
+# Выход процесса — отдельной ссылкой, чтобы тесты могли его подменить и не
+# убивать прогон тестов.
+_exit_process = os._exit
 
 # ── вспомогательное ──────────────────────────────────────────────────────────
+
+
+def _host_boot_info() -> dict[str, Any]:
+    """Идентификатор загрузки устройства и секунды, прошедшие с неё.
+
+    Uptime берём из `CLOCK_BOOTTIME` (системный вызов, а не файл): он считает
+    и время сна и совпадает с `SystemClock.elapsedRealtime` в Android. Внутри
+    proot-distro `/proc/uptime` — статический файл контейнера, сгенерированный
+    один раз (всегда показывает одно и то же «up N min»), поэтому опираться на
+    него нельзя; он остался только запасным путём для не-Linux.
+
+    `boot_id` из `/proc/sys/kernel/random/boot_id` отличает перезагрузку
+    устройства от рестарта процесса: после ребута он меняется, после рестарта
+    (runsv) — нет.
+
+    22.11: именно так и выяснилось, что «простой бота» был выключением
+    телефона (загрузка 11:20:55, сервисы поднялись 11:27:30), а не падением
+    процесса.
+    """
+    info: dict[str, Any] = {}
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="utf-8") as f:
+            info["boot_id"] = f.read().strip()[:36] or None
+    except OSError:
+        pass
+    up: float | None = None
+    try:
+        up = time.clock_gettime(time.CLOCK_BOOTTIME)
+    except (AttributeError, OSError):
+        try:
+            with open("/proc/uptime", encoding="utf-8") as f:
+                up = float(f.read().split()[0])
+        except (OSError, ValueError, IndexError):
+            up = None
+    if up is not None:
+        info["host_uptime_sec"] = round(up, 1)
+    return info
 
 
 def _f(value: Any) -> float:
@@ -362,6 +422,34 @@ def _bybit_retryable(exc: BaseException) -> bool:
         isinstance(exc, ResponseError) and exc.retryable)
 
 
+def _chain_has(exc: BaseException, pred) -> bool:
+    """Есть ли исключение, удовлетворяющее pred, в цепочке причин.
+
+    Монитор оборачивает исходную ошибку в MaxRetriesError, поэтому смотрим и
+    `__cause__`, и `__context__`. Подавленный контекст (`raise ... from None`)
+    не считаем: он относится к предыдущей ошибке, а не к этой.
+    """
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        if pred(cur):
+            return True
+        seen.add(id(cur))
+        if cur.__cause__ is not None:
+            cur = cur.__cause__
+        elif not cur.__suppress_context__:
+            cur = cur.__context__
+        else:
+            cur = None
+    return False
+
+
+def _is_clock_skew(exc: BaseException) -> bool:
+    """10002 (timestamp вне recv_window) в цепочке причин."""
+    return _chain_has(
+        exc, lambda e: isinstance(e, BybitApiError) and e.ret_code == 10002)
+
+
 # Sprint 3: tenacity-обёртка с нормальным логированием (поверх ResilientCaller)
 # Если tenacity не установлен — no-op, работает только circuit breaker.
 if HAS_TENACITY:
@@ -417,11 +505,28 @@ class BybitClient:
             for p in ("trade", "monitor")
         }
         self._purpose = "trade"          # текущий контекст вызова
+        self._force = False              # аварийный режим: мимо предохранителя
         self._degraded_since: dict[str, float] = {}  # purpose → когда сбой
 
     # ── контекст вызова: торговля или сопровождение ───────────────────────
     def _resolve_purpose(self, purpose: str | None) -> str:
         return purpose or self._purpose or "trade"
+
+    @contextlib.contextmanager
+    def force_calls(self):
+        """Аварийный режим: вызовы идут мимо предохранителей.
+
+        Нужен для выхода из позиции: если breaker разомкнут, обычный путь
+        получает CircuitOpenError и позиция остаётся голой. Внутри контекста
+        ретраи по-прежнему работают для сетевых ошибок, но разомкнутый
+        предохранитель не блокирует вызов и не учитывает его сбои.
+        """
+        prev = self._force
+        self._force = True
+        try:
+            yield
+        finally:
+            self._force = prev
 
     def _http_timeout(self, purpose: str | None = None) -> tuple[float, float]:
         """(connect, read). Монитору хватит 2/3 с: ретрай — следующий тик."""
@@ -515,38 +620,68 @@ class BybitClient:
         """Единая точка ретраев: tenacity (логирование) + ResilientCaller (breaker)."""
         resolved = self._resolve_purpose(purpose)
         caller = self.callers[resolved]
+        force = self._force
 
         # tenacity снаружи — логирует каждую паузу перед повтором
         def _inner():
             return caller.call(fn, retryable=_bybit_retryable,
-                               max_attempts=max_attempts)  # type: ignore
+                               max_attempts=max_attempts,
+                               bypass=force)  # type: ignore
 
-        if HAS_TENACITY:
-            # tenacity ретраит только retryable исключения — остальные сразу всплывают
-            dec = retry(
-                retry=retry_if_exception(_bybit_retryable),
-                stop=stop_after_attempt(max_attempts or caller.max_attempts),
-                wait=wait_exponential_jitter(initial=0.4, max=8, jitter=2),
-                before_sleep=before_sleep_log(logger, logging.WARNING),
-                reraise=True,
-            )
-            try:
+        try:
+            if HAS_TENACITY:
+                # tenacity ретраит только retryable исключения — остальные сразу всплывают
+                dec = retry(
+                    retry=retry_if_exception(_bybit_retryable),
+                    stop=stop_after_attempt(max_attempts or caller.max_attempts),
+                    wait=wait_exponential_jitter(initial=0.4, max=8, jitter=2),
+                    before_sleep=before_sleep_log(logger, logging.WARNING),
+                    reraise=True,
+                )
                 result = dec(_inner)()
-            except Exception:
+            else:
+                result = _inner()
+        except Exception as exc:
+            # 10002 = timestamp вне recv_window: `_check` уже пересеял часы,
+            # поэтому второй запрос идёт со свежим timestamp и проходит.
+            # Нужен именно monitor: у него 1 попытка, и короткий фриз
+            # процесса (5-25 с на телефоне) съедал тик целиком — за сутки
+            # 24.11 накопилось 148 таких отказов (reconcile_positions +
+            # monitor). Для trade поведение не меняется: там 4 попытки.
+            if resolved == "monitor" and _is_clock_skew(exc):
+                logger.warning("10002 на monitor: повтор после синхронизации "
+                               "часов")
+                try:
+                    result = caller.call(fn, retryable=_bybit_retryable,
+                                         max_attempts=1, bypass=force)
+                except Exception:
+                    if not force:
+                        self._mark_degraded(resolved)
+                    raise
+            else:
                 # Помечаем деградацию контура: по ней бот решает, можно ли
                 # открывать новые циклы (слепой вход = сироты).
-                self._degraded_since.setdefault(resolved, time.monotonic())
+                # Детерминированный отказ бизнес-логики — не деградация:
+                # API ответил, контур жив.
+                if not force:
+                    self._mark_degraded(resolved)
                 raise
+        if not force:
             self._degraded_since.pop(resolved, None)
-            return result
-        else:
-            try:
-                result = _inner()
-            except Exception:
-                self._degraded_since.setdefault(resolved, time.monotonic())
-                raise
-            self._degraded_since.pop(resolved, None)
-            return result
+        return result
+
+    def _mark_degraded(self, purpose: str) -> None:
+        """Отметить деградацию контура (кроме детерминированных отказов).
+
+        Retryable-причина ищется по всей цепочке: исчерпание повторов даёт
+        MaxRetriesError, который сам по себе не retryable, хотя внутри лежит
+        таймаут или 10002. Раньше флаг в этом случае не ставился, и «слепой
+        вход» (blind_block_sec) не срабатывал именно тогда, когда он нужен.
+        """
+        exc = sys.exc_info()[1]
+        if exc is not None and not _chain_has(exc, _bybit_retryable):
+            return
+        self._degraded_since.setdefault(purpose, time.monotonic())
 
     def _get(self, path: str, params: dict | None = None,
              signed: bool = False, purpose: str | None = None) -> dict:
@@ -560,36 +695,36 @@ class BybitClient:
             return self._call_resilient(fn, purpose=purpose)
         qs = urllib.parse.urlencode(sorted(params.items()))
 
-        def fn():
+        def fn_signed():
             ts = int(time.time() * 1000) + self.time_offset_ms
             r = requests.get(self.base + path + "?" + qs, timeout=timeout,
                              headers=self._headers(ts, self._sign(ts, qs)))
             return self._check(r)
-        return self._call_resilient(fn, purpose=purpose)
+        return self._call_resilient(fn_signed, purpose=purpose)
 
     def _post(self, path: str, body: dict,
               purpose: str | None = "trade") -> dict:
         data = json.dumps(body, separators=(",", ":"))
         timeout = self._http_timeout(purpose)
 
-        def fn():
+        def fn_post():
             ts = int(time.time() * 1000) + self.time_offset_ms
             r = requests.post(self.base + path, data=data, timeout=timeout,
                               headers=self._headers(ts, self._sign(ts, data)))
             return self._check(r)
-        return self._call_resilient(fn, purpose=purpose)
+        return self._call_resilient(fn_post, purpose=purpose)
 
     # публичные
     def server_time(self) -> int:
         # поле time лежит в корне ответа, а не в result — читаем сырой JSON.
         timeout = self._http_timeout()
 
-        def fn():
+        def fn_time():
             r = requests.get(self.base + "/v5/market/time", timeout=timeout)
             if not 200 <= r.status_code < 300:
                 raise ResponseError(r.status_code, r.text[:200])
             return int(r.json().get("time", 0))
-        return self._call_resilient(fn)
+        return self._call_resilient(fn_time)
 
     def instruments(self, symbol: str | None = None) -> list[dict]:
         p = {"category": "linear"}
@@ -779,6 +914,15 @@ class MainnetQuoteFeed:
 
     WS_URL = "wss://stream.bybit.com/v5/public/linear"
     REST_URL = "https://api.bybit.com/v5/market/tickers"
+    # Задержка happy eyeballs при подключении. Без неё asyncio перебирает
+    # адреса из getaddrinfo последовательно и переходит к следующему только
+    # по OSError: зависший connect съедает весь open_timeout. У этого хоста
+    # 8 адресов IPv6 идут раньше первого IPv4, поэтому мёртвый IPv6-путь
+    # даёт провал за провалом ровно по open_timeout — так 17.11 06:31–06:49
+    # 19 раз подряд не подключился скринер. Адреса в подписке на тикеры
+    # свежие, потери данных нет (REST-фолбэк), но сторож «лента недоступна»
+    # из-за этого срабатывает ложно.
+    WS_HAPPY_EYEBALLS_DELAY = 0.25
 
     def __init__(self, ttl_ms: int = 3000, ping_sec: float = 15,
                  stale_pong_sec: float = 20, rest_fallback_after_sec: float = 30,
@@ -858,7 +1002,8 @@ class MainnetQuoteFeed:
             try:
                 async with websockets.connect(
                         self.WS_URL, ping_interval=None, open_timeout=10,
-                        close_timeout=5, max_queue=256) as ws:
+                        close_timeout=5, max_queue=256,
+                        happy_eyeballs_delay=self.WS_HAPPY_EYEBALLS_DELAY) as ws:
                     attempt = 0
                     with self._lock:
                         self._pending.extend(
@@ -1079,6 +1224,9 @@ class PaperClient:
 
     def server_time(self) -> int:
         return self.bybit.server_time()
+
+    def sync_time(self) -> int:
+        return self.bybit.sync_time()
 
     def instruments(self, symbol: str | None = None) -> list[dict]:
         return self.bybit.instruments(symbol)
@@ -1348,6 +1496,10 @@ class DcaBot:
                  exit_maker_timeout_sec: float = 15.0,
                  max_exit_slippage_pct: float = 0.5,
                  exit_force_after_sec: float = 180.0,
+                 # Лимитный вход: PostOnly по цене сигнала вместо маркета.
+                 # Не исполнилось за таймаут — сигнал пропускается.
+                 entry_maker_enabled: bool = False,
+                 entry_maker_timeout_sec: float = 60.0,
                  signal_poll_sec: float = 0.5,
                  short_dca_enabled: bool = True,
                  # Лимит одновременных циклов на источник сигналов
@@ -1407,6 +1559,9 @@ class DcaBot:
         self.exit_maker_timeout_sec = max(0.0, _f(exit_maker_timeout_sec))
         self.max_exit_slippage_pct = max(0.0, _f(max_exit_slippage_pct))
         self.exit_force_after_sec = max(0.0, _f(exit_force_after_sec))
+        # ── лимитный вход вместо маркета (CHANGES.md, предрегистрация) ──
+        self.entry_maker_enabled = bool(entry_maker_enabled)
+        self.entry_maker_timeout_sec = max(0.0, _f(entry_maker_timeout_sec))
         self.signal_poll_sec = max(0.05, _f(signal_poll_sec) or 0.5)
         self.short_dca_enabled = bool(short_dca_enabled)
         self.pnl_retry_sec = 60.0
@@ -1417,7 +1572,7 @@ class DcaBot:
         self._positions_on_exchange = 0
         self._orphans_total = 0
         self._instruments: dict[str, InstrumentInfo] = {}
-        self._last_prices: dict[str, float] = {}
+        self._last_prices: dict[str, tuple[float, float]] = {}  # символ → (цена, ts)
         # ── Риск-гард: состояние (сохраняется в стейте) ───────────────────
         self.risk_max_consecutive_stops = int(risk_max_consecutive_stops)
         self.risk_pause_after_stops_min = int(risk_pause_after_stops_min)
@@ -1509,9 +1664,15 @@ class DcaBot:
 
         if is_stop:
             self.risk_consecutive_stops += 1
+            # `risk_paused_until` хранит метку последней паузы и не обнуляется
+            # (она же уходит в стейт и в текст отказа). Поэтому «нет активной
+            # паузы» — это `now_ms >= risk_paused_until`, а не «поле пустое».
+            # Раньше стояло `not self.risk_paused_until`, и после первой же
+            # паузы (12.11) гард замолкал навсегда: 35 серий по 3 стопа за
+            # трое суток и ни одной паузы.
             if (self.risk_max_consecutive_stops > 0
                     and self.risk_consecutive_stops >= self.risk_max_consecutive_stops
-                    and not self.risk_paused_until):
+                    and now_ms >= self.risk_paused_until):
                 self.risk_paused_until = now_ms + self.risk_pause_after_stops_min * 60_000
                 self.journal.write("risk_pause_started",
                                    consecutive_stops=self.risk_consecutive_stops,
@@ -1558,10 +1719,39 @@ class DcaBot:
         self._monitor_cycles()
         self._save_state()
 
+    def _journal_start(self) -> None:
+        """Отметить в журнале факт старта процесса и вид старта.
+
+        Пишем `bot_started` с `boot_id` и `host_uptime_sec`; из них выводится
+        `boot_ts` — момент загрузки устройства. Две записи с одинаковым
+        `boot_ts` = рестарт процесса (runsv), с разным — перезагрузка
+        телефона. Раньше это различалось только грепом по текстовому логу.
+        """
+        info = _host_boot_info()
+        up = info.get("host_uptime_sec")
+        now_s = int(time.time())
+        self.journal.write(
+            "bot_started",
+            pid=os.getpid(),
+            mode=self.mode,
+            boot_id=info.get("boot_id"),
+            host_uptime_sec=up,
+            boot_ts=(int(now_s - up) if up is not None else None),
+            open_cycles=sum(1 for c in self.cycles.values()
+                            if not c.get("closed")),
+        )
+        logger.info("bot_started: boot_id=%s uptime=%.0f с → загрузка %s",
+                    info.get("boot_id") or "?",
+                    up if up is not None else -1,
+                    (time.strftime("%Y-%m-%d %H:%M:%S",
+                                   time.localtime(now_s - up))
+                     if up is not None else "?"))
+
     def run(self) -> None:
         logger.info("бот запущен: режим=%s сигналы=%s журнал=%s стейт=%s",
                     self.mode, self.screener_path, self.journal_path,
                     self.state_path)
+        self._journal_start()
         self._startup_reconcile()
         last_hb = time.monotonic()
         # Двухчастотный цикл: новые сигналы вычитываются часто
@@ -1576,6 +1766,10 @@ class DcaBot:
                 now = time.monotonic()
                 if now >= next_signal_poll:
                     self._poll_signals()
+                    try:
+                        self._drive_pending_entries()
+                    except Exception as e:  # noqa: BLE001 — такт не должен падать
+                        logger.error("драйвер лимитных входов: %s", e)
                     next_signal_poll = now + max(0.05, self.signal_poll_sec)
                 if now >= next_monitor:
                     self._check_process_stall(now)
@@ -1608,6 +1802,11 @@ class DcaBot:
         now — time.monotonic() на входе такта. Если с прошлого такта прошло
         больше PROCESS_STALL_GAP_SEC, пишем событие process_stall в журнал и
         WARNING в лог: по нему видно, помог ли wake-lock.
+
+        Пауза больше PROCESS_STALL_EXIT_SEC — это уже не задумчивость, а
+        стойка: пишем process_stall_exit и выходим кодом 1, чтобы runsv поднял
+        чистый процесс. Выход безопасен: циклы восстанавливаются из журнала,
+        а стоп/TP стоят на бирже.
         """
         last = self._last_monitor_tick
         self._last_monitor_tick = now
@@ -1617,6 +1816,21 @@ class DcaBot:
         if gap > PROCESS_STALL_GAP_SEC:
             gap_sec = round(gap, 1)
             self.journal.write("process_stall", gap_sec=gap_sec)
+            if gap > PROCESS_STALL_EXIT_SEC:
+                open_n = sum(1 for c in self.cycles.values()
+                             if not c.get("closed"))
+                self.journal.write("process_stall_exit", gap_sec=gap_sec,
+                                   open_cycles=open_n,
+                                   threshold_sec=PROCESS_STALL_EXIT_SEC)
+                logger.error("process_stall: пауза монитора %.1f с > %.0f с — "
+                             "процесс завис, выход код 1 (открыто циклов %d)",
+                             gap, PROCESS_STALL_EXIT_SEC, open_n)
+                try:
+                    self._save_state()  # стейт не старше последней паузы
+                except Exception:  # noqa: BLE001
+                    pass
+                _exit_process(1)
+                return gap
             logger.warning("process_stall: пауза монитора %.1f с (> %.0f с)",
                            gap, PROCESS_STALL_GAP_SEC)
             return gap
@@ -1928,14 +2142,23 @@ class DcaBot:
     # ── открытие цикла ────────────────────────────────────────────────────────
 
     def _testnet_price(self, symbol: str) -> float | None:
-        if symbol in self._last_prices:
-            return self._last_prices[symbol]
+        """Текущая цена символа с коротким кэшем (PRICE_CACHE_TTL_SEC).
+
+        Раньше здесь был кэш без срока жизни: цена запоминалась при первом
+        упоминании символа и больше не обновлялась, пока жив процесс. Размер
+        входа (`entry_usdt / ref`) считался от неё, поэтому по подорожавшим
+        монетам бот входил больше плана — наблюдалось 46 USDT вместо 20.
+        """
+        now = time.monotonic()
+        hit = self._last_prices.get(symbol)
+        if hit and (now - hit[1]) < PRICE_CACHE_TTL_SEC:
+            return hit[0]
         try:
             t = self.client.ticker(symbol)
             if t:
                 p = _f(t.get("lastPrice") or t.get("markPrice"))
                 if p > 0:
-                    self._last_prices[symbol] = p
+                    self._last_prices[symbol] = (p, now)
                     return p
         except Exception as e:
             logger.warning("нет тикера %s: %s", symbol, e)
@@ -2099,6 +2322,23 @@ class DcaBot:
         self.cycles[sig_id] = c
 
         entry_link = base
+        if self.entry_maker_enabled and self.entry_maker_timeout_sec > 0:
+            # Лимитный вход: PostOnly по цене сигнала. Не исполнилось за
+            # таймаут — сигнал пропускается, маркет не догоняем (CHANGES.md,
+            # предрегистрация 2026-12-04). Филл ловит _drive_pending_entries в
+            # такте опроса сигналов, чтобы не блокировать монитор циклов.
+            try:
+                self._place_entry_limit(c, side=side, qty=qty, price=ref,
+                                        link=entry_link)
+            except Exception as e:  # noqa: BLE001 — PostOnly отвергнут и т.п.
+                logger.error("лимитный вход %s не выставлен: %s", symbol, e)
+                denylist_if_untradable(symbol, e)
+                self.journal.write("signal_rejected", signal_id=sig_id,
+                                   symbol=symbol, reason="entry_limit_rejected",
+                                   error=str(e))
+                self.cycles.pop(sig_id, None)
+                self._save_state()
+            return
         try:
             self._place(c, side=side, order_type="Market", qty=qty, price=None,
                         reduce_only=False, tif="IOC", role="entry",
@@ -2226,6 +2466,140 @@ class DcaBot:
             time.sleep(0.4)
         return last
 
+    def _place_entry_limit(self, c: dict, *, side: str, qty: float,
+                           price: float, link: str) -> None:
+        """PostOnly-лимитка по цене сигнала вместо маркета (вход).
+
+        Цена не подрезается под стакан: если сигнальная цена уже пересекла
+        встречную, биржа отвергнет PostOnly — это штатный сценарий, сигнал
+        пропускается (CHANGES.md, предрегистрация 2026-12-04). Ждём филл
+        неблокирующе: опрос делает _drive_pending_entries в такте сигналов.
+        """
+        px = quantize_price(_f(price), c["tick_size"])
+        if px <= 0:
+            raise BybitOrderError("нет цены для лимитного входа")
+        self._place(c, side=side, order_type="Limit", qty=qty, price=px,
+                    reduce_only=False, tif="PostOnly", role="entry",
+                    link=link)
+        c["entry_pending"] = {
+            "link": link,
+            "price": px,
+            "qty": qty,
+            "deadline": time.time() + self.entry_maker_timeout_sec,
+        }
+        self.journal.write(
+            "entry_limit_placed", signal_id=c["signal_id"],
+            cycle_id=c["cycle_id"], symbol=c["symbol"], side=side,
+            qty=qty, price=px, expected_price=c["price_testnet"],
+            timeout_sec=self.entry_maker_timeout_sec)
+        logger.info("лимитный вход %s %s x%.6g @%.8g (PostOnly, %.0f с)",
+                    c["symbol"], side, qty, px, self.entry_maker_timeout_sec)
+
+    def _drive_pending_entries(self) -> None:
+        """Один шаг лимитных входов: филл, частичный филл, таймаут.
+
+        Полный филл и частичный филл обрабатываются одинаково: остаток
+        снимается, цикл открывается на фактически исполненный объём.
+        Нет филла за таймаут — ордер снимается, сигнал пропускается
+        (в маркет не догоняем).
+        """
+        for c in list(self.cycles.values()):
+            st = c.get("entry_pending")
+            if not st or c.get("closed"):
+                continue
+            link = str(st.get("link") or "")
+            if not link:
+                c.pop("entry_pending", None)
+                continue
+            order_id = (c["links"].get(link) or {}).get("order_id")
+            try:
+                order = self.client.get_order(c["symbol"], link,
+                                              order_id=order_id)
+            except Exception as e:  # noqa: BLE001 — повторим на следующем такте
+                self._api_error("entry_get_order", symbol=c["symbol"],
+                                link=link, error=str(e))
+                continue
+            status = str((order or {}).get("orderStatus") or "")
+            cum = _f((order or {}).get("cumExecQty", 0))
+            expired = time.time() >= _f(st.get("deadline"))
+            if cum > 0:
+                self._finalize_entry_fill(c, link, cum)
+                continue
+            if status in ("Cancelled", "Rejected", "Expired") or expired \
+                    or order is None:
+                self._abandon_entry(c, link, status or "timeout")
+
+    def _finalize_entry_fill(self, c: dict, link: str, cum: float) -> None:
+        """Снять остаток лимитки и открыть цикл на исполненный объём."""
+        try:
+            self.client.cancel_order(c["symbol"], link)
+        except Exception as e:  # noqa: BLE001 — 110001 = уже не активен
+            if "110001" not in str(e):
+                self._api_error("entry_cancel", symbol=c["symbol"],
+                                link=link, error=str(e))
+        order = None
+        try:
+            order = self.client.get_order(
+                c["symbol"], link,
+                order_id=(c["links"].get(link) or {}).get("order_id"))
+        except Exception as e:  # noqa: BLE001 — возьмём cum из опроса
+            self._api_error("entry_get_final", symbol=c["symbol"],
+                            link=link, error=str(e))
+        if order is not None:
+            cum = max(cum, _f(order.get("cumExecQty", 0)))
+        limit_px = 0.0
+        c["links"].pop(link, None)
+        c["fills"].pop(link, None)
+        pending = c.pop("entry_pending", None) or {}
+        limit_px = _f(pending.get("price"))
+        now = int(time.time() * 1000)
+        price = _f((order or {}).get("avgPrice")
+                   or (order or {}).get("price") or limit_px
+                   or c["price_testnet"])
+        fee = _f((order or {}).get("cumExecFee", 0))
+        try:
+            self._on_fill(c, link, "entry", cum, price, fee, now,
+                          order or {})
+        except Exception as e:  # noqa: BLE001 — филл уже на бирже
+            self._api_error("on_fill", symbol=c["symbol"], link=link,
+                            role="entry", error=str(e))
+            logger.error("вход %s исполнен, но пост-обработка неполна: %s",
+                         c["symbol"], e)
+        c["fills"][link] = cum
+        c["links"].pop(link, None)
+        self.journal.write(
+            "entry_limit_filled", signal_id=c["signal_id"],
+            cycle_id=c["cycle_id"], symbol=c["symbol"], side=c["side"],
+            qty=cum, price=round(price, 8),
+            order_qty=_f((order or {}).get("qty") or 0),
+            partial=cum < _f((order or {}).get("qty") or cum),
+            status=str((order or {}).get("orderStatus") or ""))
+        self._save_state()
+
+    def _abandon_entry(self, c: dict, link: str, why: str) -> None:
+        """Снять неисполненную лимитку и отклонить сигнал (без маркета)."""
+        try:
+            self.client.cancel_order(c["symbol"], link)
+        except Exception as e:  # noqa: BLE001 — 110001 = уже не активен
+            if "110001" not in str(e):
+                self._api_error("entry_cancel", symbol=c["symbol"],
+                                link=link, error=str(e))
+        c["links"].pop(link, None)
+        c["fills"].pop(link, None)
+        c.pop("entry_pending", None)
+        self.cycles.pop(c["cycle_id"], None)
+        reason = "entry_unfilled" if why in ("timeout", "Cancelled",
+                                             "Expired", "New", "") else \
+            "entry_limit_rejected"
+        self.journal.write(
+            "signal_rejected", signal_id=c["signal_id"],
+            symbol=c["symbol"], reason=reason,
+            reject_reason=reason, order_status=why,
+            entry_price=_f(c.get("price_testnet")))
+        logger.info("лимитный вход %s не исполнен (%s) — сигнал пропущен",
+                    c["symbol"], why)
+        self._save_state()
+
     def _safe_cancel(self, c: dict, link: str) -> None:
         c["links"].pop(link, None)
         c["fills"].pop(link, None)
@@ -2337,8 +2711,9 @@ class DcaBot:
                                *, sync_stop: bool = True) -> None:
         p = self.p
         step_pct = effective_step_pct(p, c["natr"])
-        tp_pct = rbot.take_profit_pct_at(p, c["docups"])
-        tp = rbot.tp_price(c["avg_entry"], c["side"], tp_pct, c["tick_size"])
+        tp_pct = rbot.take_profit_pct_at(p, c["docups"])  # type: ignore[attr-defined]
+        tp = rbot.tp_price(c["avg_entry"], c["side"], tp_pct,  # type: ignore[attr-defined]
+                           c["tick_size"])
         self._place_tp(c, tp)
         if c["docups"] < self._max_docups_for(c):
             next_level = c["last_fill_price"] * (
@@ -2618,10 +2993,18 @@ class DcaBot:
             return
         c["stop_armed"] = False
         try:
-            self.client.set_trading_stop(c["symbol"], None)
+            # Мимо предохранителя: иначе снятие стопа после закрытия
+            # отклонялось с «предохранитель open: запрос отклонён» и висело
+            # в api_error (16.11 05:41 TACUSDT).
+            with self._force_api():
+                self.client.set_trading_stop(c["symbol"], None)
         except Exception as e:  # noqa: BLE001
             if "34040" in str(e):
                 logger.info("clear_trading_stop %s: 34040 (not modified) — игнорируем",
+                            c["symbol"])
+            elif self._is_zero_position_error(e):
+                # Позиции нет — снимать нечего, это не ошибка.
+                logger.info("clear_trading_stop %s: позиции нет — пропускаем",
                             c["symbol"])
             else:
                 self._api_error("clear_trading_stop",
@@ -2849,11 +3232,20 @@ class DcaBot:
 
     @staticmethod
     def _is_zero_position_error(exc: BaseException) -> bool:
-        """110017: reduceOnly-ордер в нулевую позицию (позиции уже нет)."""
+        """Позиции уже нет — ордер в ноль (не ошибка закрытия).
+
+        Bybit отвечает разными кодами на разные операции:
+          * 110017 — reduceOnly-ордер в нулевую позицию;
+          * 10001 «can not set tp/sl/ts for zero position» — стоп/TP по
+            нулевой позиции (ETF 16.11: стоп после DCA сработал раньше,
+            чем бот успел верифицировать перестановку).
+        """
         if isinstance(exc, BybitApiError):
-            return exc.ret_code == 110017
-        text = str(exc)
-        return "110017" in text or "current position is zero" in text.lower()
+            return exc.ret_code == 110017 or (
+                "for zero position" in str(exc).lower())
+        text = str(exc).lower()
+        return ("110017" in text or "current position is zero" in text
+                or "for zero position" in text)
 
     def _exchange_exit_reason(self, c: dict,
                               default: str = "unknown_exchange",
@@ -3171,6 +3563,24 @@ class DcaBot:
 
     # ── выход с защитой от проскальзывания ────────────────────────────────────
 
+    def _force_api(self):
+        """Контекст «мимо предохранителя» для аварийного закрытия.
+
+        Пока контур сопровождения деградировал, breaker размыкается, и
+        reduce-only закрытие получало «предохранитель open: запрос отклонён»
+        (16.11 05:04 BARDUSDT: 40 с не могли закрыть позицию по hard_sl,
+        в итоге её закрыл биржевой стоп по −0.97). У выхода из позиции
+        приоритет выше защиты API. У FakeClient в тестах такого метода нет —
+        тогда обычный контекст.
+        """
+        fn = getattr(self.client, "force_calls", None)
+        if callable(fn):
+            try:
+                return fn()
+            except Exception:  # noqa: BLE001
+                return contextlib.nullcontext()
+        return contextlib.nullcontext()
+
     def _close_fast(self, c: dict, reason: str) -> None:
         """hard_sl / loss_cap: отмена TP/DCA + маркет-IOC сразу и добивка.
 
@@ -3183,7 +3593,8 @@ class DcaBot:
         """
         for link, o in list(c["links"].items()):
             if o["role"] in ("tp", "dca"):
-                self._safe_cancel(c, link)
+                with self._force_api():
+                    self._safe_cancel(c, link)
         c["close_reason"] = reason
         if _f(c.get("qty")) <= 0:
             c.pop("closing", None)
@@ -3327,50 +3738,127 @@ class DcaBot:
         return best, mid, half_spread_pct
 
     def _market_close_once(self, c: dict, exit_side: str) -> bool:
-        """Один маркет-IOC на остаток позиции. True — позиция вышла."""
+        """Один маркет-IOC на остаток позиции. True — позиция вышла.
+
+        Идёт мимо предохранителя: просадка API не должна запрещать выход.
+        """
+        with self._force_api():
+            return self._market_close_once_inner(c, exit_side)
+
+    @staticmethod
+    def _floor_to_step(value: float, step: float) -> float:
+        """Округлить размер ВНИЗ к шагу: для выхода вверх нельзя.
+
+        В отличие от quantize_qty (округление к ближайшему), размер выхода
+        больше остатка биржа отвергает как «10001 Qty invalid».
+        """
+        if value <= 0:
+            return 0.0
+        if step <= 0:
+            return value
+        n = math.floor(value / step + 1e-9)
+        if n <= 0:
+            return 0.0
+        return round(n * step, 12)
+
+    @staticmethod
+    def _is_bad_qty_error(exc: BaseException) -> bool:
+        """Bybit 10001 «Qty invalid» — биржа не приняла размер ордера."""
+        text = str(exc).lower()
+        return "qty invalid" in text or "invalid qty" in text
+
+    def _closable_qty(self, c: dict) -> float:
+        """Остаток для reduce-only закрытия, округлённый вниз по шагу.
+
+        Локальный остаток после арифметики по филлам может быть не кратен
+        qtyStep (0.6000000000000001 или 0.0006 при шаге 0.001). Округление
+        вверх даёт qty больше позиции → «10001 Qty invalid» → аварийное
+        закрытие не проходит (16.11 BARDUSDT: 40 с не могли выйти по
+        hard_sl, позицию закрыл биржевой стоп). Пыль меньше шага оставляем
+        как есть: лучше попытка, чем гарантированный отказ.
+        """
+        qty = _f(c.get("qty"))
+        floored = self._floor_to_step(qty, _f(c.get("qty_step")))
+        return floored if floored > 0 else qty
+
+    def _market_close_once_inner(self, c: dict, exit_side: str) -> bool:
         reason = c.get("close_reason") or "manual"
         expected = self._expected_exit_price(c, exit_side)
-        seq = int(c.get("close_seq") or 0) + 1
-        c["close_seq"] = seq
-        link = _link(c["signal_id"], f"_c{seq}")
-        try:
-            self._place(c, side=exit_side, order_type="Market",
-                        qty=_f(c["qty"]), price=None, reduce_only=True,
-                        tif="IOC", role="close", link=link)
-            order = self._wait_fill(c, link, self.bp.fill_timeout_ms)
-            cum = _f(order.get("cumExecQty")) if order else 0.0
-            if order is None or cum <= 0:
-                raise BybitOrderError("рыночное закрытие не исполнилось")
-            price = _f(order.get("avgPrice") or order.get("price"))
-            fee = _f(order.get("cumExecFee"))
-            # Контроль факта: если исполнились хуже ожидаемой цены сильнее
-            # лимита — зафиксировать нарушение (позиция уже вышла, но метрика
-            # должна показывать, где фильтр не спас).
-            if expected is not None and self.max_exit_slippage_pct > 0 \
-                    and expected[0] > 0:
-                adverse = ((expected[0] - price) / expected[0] * 100
-                           if exit_side == "Sell"
-                           else (price - expected[0]) / expected[0] * 100)
-                if adverse > self.max_exit_slippage_pct:
-                    self.journal.write("exit_slippage_breach",
-                                       cycle_id=c["cycle_id"],
-                                       symbol=c["symbol"],
-                                       expected_price=round(expected[0], 10),
-                                       filled_price=round(price, 10),
-                                       slippage_pct=round(adverse, 4),
-                                       limit_pct=self.max_exit_slippage_pct)
-            self._apply_close_fill(c, cum, price, fee, role="close")
-        except Exception as e:  # noqa: BLE001
-            # 110017: позиции уже нет (её закрыл биржевой стоп/внешний
-            # ордер). Это не ошибка закрытия — финализируем по closed-pnl.
-            if self._is_zero_position_error(e) \
-                    and self._finalize_flat_cycle(c):
-                return True
-            self._api_error("market_close",
-                            symbol=c["symbol"], reason=reason, error=str(e))
-            logger.error("закрытие %s (%s) не удалось: %s",
-                         c["symbol"], reason, e)
-            return False
+        pending = [self._closable_qty(c)]
+        asked_exchange = False
+        used_exchange_qty = False
+        while pending:
+            qty = pending.pop(0)
+            seq = int(c.get("close_seq") or 0) + 1
+            c["close_seq"] = seq
+            link = _link(c["signal_id"], f"_c{seq}")
+            try:
+                self._place(c, side=exit_side, order_type="Market",
+                            qty=qty, price=None, reduce_only=True,
+                            tif="IOC", role="close", link=link)
+                order = self._wait_fill(c, link, self.bp.fill_timeout_ms)
+                cum = _f(order.get("cumExecQty")) if order else 0.0
+                if order is None or cum <= 0:
+                    raise BybitOrderError("рыночное закрытие не исполнилось")
+                price = _f(order.get("avgPrice") or order.get("price"))
+                fee = _f(order.get("cumExecFee"))
+                # Контроль факта: если исполнились хуже ожидаемой цены сильнее
+                # лимита — зафиксировать нарушение (позиция уже вышла, но метрика
+                # должна показывать, где фильтр не спас).
+                if expected is not None and self.max_exit_slippage_pct > 0 \
+                        and expected[0] > 0:
+                    adverse = ((expected[0] - price) / expected[0] * 100
+                               if exit_side == "Sell"
+                               else (price - expected[0]) / expected[0] * 100)
+                    if adverse > self.max_exit_slippage_pct:
+                        self.journal.write("exit_slippage_breach",
+                                           cycle_id=c["cycle_id"],
+                                           symbol=c["symbol"],
+                                           expected_price=round(expected[0], 10),
+                                           filled_price=round(price, 10),
+                                           slippage_pct=round(adverse, 4),
+                                           limit_pct=self.max_exit_slippage_pct)
+                self._apply_close_fill(c, cum, price, fee, role="close")
+                if used_exchange_qty and _f(c.get("qty")) > 0:
+                    # Выходили на биржевой размер: если биржа уже пуста,
+                    # локальный «хвост» — фантомный, добивать его нечем.
+                    ex = self._exchange_position_qty(c["symbol"])
+                    if ex is not None and ex <= 0:
+                        logger.warning(
+                            "закрытие %s: локальный остаток %.8g не "
+                            "подтверждён биржей — обнуляем",
+                            c["symbol"], _f(c.get("qty")))
+                        c["qty"] = 0.0
+            except Exception as e:  # noqa: BLE001
+                # 110017 / 10001 «for zero position»: позиции уже нет (её
+                # закрыл биржевой стоп/внешний ордер). Не ошибка закрытия —
+                # финализируем по closed-pnl.
+                if self._is_zero_position_error(e) \
+                        and self._finalize_flat_cycle(c):
+                    return True
+                # «Qty invalid»: локальный остаток разошёлся с биржевым.
+                # Переспрашиваем размер позиции и повторяем ровно на него.
+                if not asked_exchange and self._is_bad_qty_error(e):
+                    asked_exchange = True
+                    ex = self._exchange_position_qty(c["symbol"])
+                    if ex is not None and ex <= 0 \
+                            and self._finalize_flat_cycle(c):
+                        return True
+                    if ex is not None and ex > 0:
+                        alt = self._floor_to_step(ex, _f(c.get("qty_step")))
+                        if alt > 0 and abs(alt - qty) > 1e-12:
+                            logger.warning(
+                                "закрытие %s: %s — повтор на биржевой "
+                                "размер %.8g", c["symbol"], e, alt)
+                            pending.append(alt)
+                            used_exchange_qty = True
+                            continue
+                self._api_error("market_close",
+                                symbol=c["symbol"], reason=reason, error=str(e))
+                logger.error("закрытие %s (%s) не удалось: %s",
+                             c["symbol"], reason, e)
+                return False
+            break
         if _f(c.get("qty")) <= 0:
             self._finalize_close(c, reason)
             return True
@@ -3433,9 +3921,20 @@ class DcaBot:
         c["closed"] = True
         qty = _f(c.get("closed_qty")) or _f(c.get("qty"))
         price = _f(c.get("exit_price")) or _f(c.get("avg_entry"))
-        # slippage: ожидаемая цена выхода (TP или стоп) vs фактическая.
-        # Положительное значение = хуже ожидаемого (проскальзывание против позиции).
-        expected_exit = _f(c.get("tp_price")) or _f(c.get("stop_level"))
+        # slippage: ожидаемая цена выхода против фактической.
+        # Положительное значение = хуже ожидаемого (проскальзывание против
+        # позиции). База зависит от типа выхода: у стопа это `stop_level`, у
+        # тейка — `tp_price`. Раньше бралось `tp_price or stop_level`, а
+        # tp_price в живом цикле выставлен всегда — поэтому по 264 стопам за
+        # 14 дней «проскальзывание» мерилось до тейка (медиана 2.6 %), то есть
+        # было бессмысленным. У выходов без целевого уровня (trailing, время,
+        # внешнее закрытие) базы нет → None.
+        if reason in ("exchange_sl", "hard_sl"):
+            expected_exit = _f(c.get("stop_level"))
+        elif reason == "take_profit":
+            expected_exit = _f(c.get("tp_price"))
+        else:
+            expected_exit = 0.0
         slippage_pct = None
         if expected_exit and expected_exit > 0 and price > 0:
             if c["side"] == "Buy":
@@ -3446,7 +3945,7 @@ class DcaBot:
                 slippage_pct = (price - expected_exit) / expected_exit * 100
         self.journal.cycle_closed(c["cycle_id"], c["symbol"],
                                   exit_reason=reason,
-                                  pnl=None if missing else round(pnl, 4),
+                                  pnl=None if missing or pnl is None else round(pnl, 4),
                                   close_ts=int(time.time() * 1000),
                                   side=c["side"], qty=qty,
                                   notional=_f(qty * price),
@@ -3498,6 +3997,10 @@ class DcaBot:
         context = getattr(self.client, "api_purpose", None)
         for c in list(self.cycles.values()):
             if c.get("closed"):
+                continue
+            if c.get("entry_pending"):
+                # Лимитка входа ещё висит: её ведёт _drive_pending_entries,
+                # монитор циклов позиции не видит и трогать её не должен.
                 continue
             try:
                 if context is None:
@@ -3809,7 +4312,55 @@ class DcaBot:
             return _f(rows[0].get("closedPnl"))
         return 0.0
 
+    def _drop_stale_pending_entries(self) -> None:
+        """Рестарт посреди окна входа: лимитки снять, сигналы пропустить.
+
+        Окно входа — 60 с; после рестарта сигнал всё равно устарел, а висящая
+        лимитка без сопровождения — риск. Если ордер всё же исполнился до
+        остановки, цикл не теряем: принимаем фактический филл и сопровождаем.
+        """
+        dropped = False
+        for c in list(self.cycles.values()):
+            st = c.get("entry_pending")
+            if not st or c.get("closed"):
+                continue
+            dropped = True
+            link = str(st.get("link") or "")
+            if link:
+                try:
+                    self.client.cancel_order(c["symbol"], link)
+                except Exception as e:  # noqa: BLE001 — 110001 = уже не активен
+                    if "110001" not in str(e):
+                        self._api_error("entry_cancel_restart",
+                                        symbol=c["symbol"], link=link,
+                                        error=str(e))
+                order = None
+                try:
+                    order = self.client.get_order(
+                        c["symbol"], link,
+                        order_id=(c["links"].get(link) or {}).get("order_id"))
+                except Exception as e:  # noqa: BLE001
+                    self._api_error("entry_get_restart", symbol=c["symbol"],
+                                    link=link, error=str(e))
+                cum = _f((order or {}).get("cumExecQty", 0))
+                if cum > 0:
+                    self._finalize_entry_fill(c, link, cum)
+                    continue
+            if link:
+                c["links"].pop(link, None)
+                c["fills"].pop(link, None)
+            c.pop("entry_pending", None)
+            self.cycles.pop(c["cycle_id"], None)
+            self.journal.write("signal_rejected", signal_id=c["signal_id"],
+                               symbol=c["symbol"], reason="entry_stale_restart",
+                               reject_reason="entry_stale_restart")
+            logger.info("рестарт: лимитка входа %s снята, сигнал пропущен",
+                        c["symbol"])
+        if dropped:
+            self._save_state()
+
     def _startup_reconcile(self) -> None:
+        self._drop_stale_pending_entries()
         n_pos, n_orphans = self._reconcile_positions()
         logger.info("startup reconcile: позиций на бирже %d, сирот %d",
                     n_pos, n_orphans)
@@ -3849,6 +4400,8 @@ class DcaBot:
                            actions=summary["actions"])
         logger.info(rcon.render(report))
         for d in report.position_discrepancies:
+            if not d.ref_id:
+                continue
             c = active.get(d.ref_id)
             if c is None:
                 continue
@@ -3870,7 +4423,7 @@ class DcaBot:
             if d.action == "recreate_order" and d.local is not None \
                     and d.local.kind == "dca":
                 c = active.get(d.local.cycle_id)
-                if c and not c.get("closed") and d.local.price:
+                if c and not c.get("closed") and d.local.price and d.ref_id:
                     try:
                         self._place(c, side=c["side"], order_type="Limit",
                                     qty=d.local.qty, price=d.local.price,
@@ -3930,13 +4483,13 @@ def _self_test(cfg_path: str) -> int:
                    len(_link("BTWUSDT:1:1786907820000", "_so9")) <= 36,
                    _link("BTWUSDT:1:1786907820000", "_so9")))
 
-    tp_buy = rbot.tp_price(100.0, "Buy", 1.2, 0.01)
-    tp_sell = rbot.tp_price(100.0, "Sell", 1.2, 0.01)
+    tp_buy = rbot.tp_price(100.0, "Buy", 1.2, 0.01)  # type: ignore[attr-defined]
+    tp_sell = rbot.tp_price(100.0, "Sell", 1.2, 0.01)  # type: ignore[attr-defined]
     checks.append(("tp_price long", abs(tp_buy - 101.2) < 1e-9, str(tp_buy)))
     checks.append(("tp_price short", abs(tp_sell - 98.8) < 1e-9, str(tp_sell)))
 
-    e0 = rbot.take_profit_pct_at(p, 0)
-    e2 = rbot.take_profit_pct_at(p, 2)
+    e0 = rbot.take_profit_pct_at(p, 0)  # type: ignore[attr-defined]
+    e2 = rbot.take_profit_pct_at(p, 2)  # type: ignore[attr-defined]
     checks.append(("tp_escalation L0/L2", e0 == 1.2 and e2 == 2.0,
                    f"{e0}/{e2}"))
 
@@ -3989,7 +4542,7 @@ def main(argv: list[str] | None = None) -> int:
     bot_section = bot_config.read_section(args.config, "bot")
     bp = bot_config.bot_params_from_config(bot_section)
     bybit_cfg = BybitConfig.from_dict(
-        bot_config.read_section(args.config, "bybit"), env=os.environ)
+        bot_config.read_section(args.config, "bybit"), env=dict(os.environ))
     sc_raw = bot_config.read_section(args.config, "screener")
     screener_path = str(sc_raw.get("journal_path") or "logs/screener-events.jsonl")
     rg_raw = bot_config.read_section(args.config, "risk_guard")
@@ -4084,6 +4637,8 @@ def main(argv: list[str] | None = None) -> int:
         exit_maker_timeout_sec=_f(dca_raw.get("exit_maker_timeout_sec") or 15),
         max_exit_slippage_pct=_f(dca_raw.get("max_exit_slippage_pct") or 0.5),
         exit_force_after_sec=_f(dca_raw.get("exit_force_after_sec") or 180),
+        entry_maker_enabled=bool(dca_raw.get("entry_maker_enabled", False)),
+        entry_maker_timeout_sec=_f(dca_raw.get("entry_maker_timeout_sec") or 60),
         short_dca_enabled=bool(dca_raw.get("short_dca_enabled", True)),
         max_cycles_per_source=max_cycles_per_source,
         signal_poll_sec=_f(bot_section.get("signal_poll_sec") or 0.5),
@@ -4099,6 +4654,11 @@ def main(argv: list[str] | None = None) -> int:
                 ", ".join(f"{k}={v}с" for k, v in
                           sorted(bot.max_signal_age_per_source.items()))
                 + f", прочие={bot.max_signal_age or 'выкл'}с")
+    logger.info("вход: %s", (
+        f"PostOnly-лимитка по цене сигнала, таймаут "
+        f"{bot.entry_maker_timeout_sec:.0f} с (не исполнилось — пропуск)"
+        if bot.entry_maker_enabled and bot.entry_maker_timeout_sec > 0
+        else "маркет IOC"))
     logger.info("сторож API: слепой вход при деградации монитора %s с "
                 "(проверка пробой не реже 1/%s с); бэкофф монитора %s; "
                 "журнал ошибок не чаще 1/%s с",
