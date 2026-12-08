@@ -56,3 +56,10 @@
   исполнитель падает с `требует API-ключи`.
 - Не плодить дубли: один `bot.py --live` → один `executor.py --live` (дубли = двойные ордера
   на одном демо-счёте). Проверка: `pgrep -a python3`.
+
+## Проектные skills
+- `bot-live-ops` — статус runsv, рестарт, дубли, heartbeat, открытые циклы, env.
+- `bot-log-analysis` — циклы, WR, PnL, источники, окна Kyiv, аномалии журналов.
+- `bot-experiments` — предрегистрация, train/test, ДИ, издержки, selection bias.
+- `bot-testing` — тесты без pytest, `PaperClient`, replay, fault injection.
+
