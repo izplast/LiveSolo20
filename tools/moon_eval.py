@@ -696,7 +696,7 @@ def main() -> int:
         "test": aggregate(climax_test, test_days),
     }
     log("\n=== Climax (MoonScore >= 86) ===")
-    for split, recs, days in (("train", climax_train, train_days), ("test", climax_test, test_days)):
+    for split, _recs, _days in (("train", climax_train, train_days), ("test", climax_test, test_days)):
         agg = report["climax"][split]
         if agg.get("n"):
             r8 = agg["ret8"]

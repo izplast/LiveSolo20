@@ -93,7 +93,7 @@ def pool_stats(pools: dict[str, list[str]]) -> dict[str, Any]:
     appearances = Counter(s for d in days for s in sets[d])
     sizes = [len(sets[d]) for d in days]
     churn = []
-    for a, b in zip(days, days[1:]):
+    for a, b in zip(days, days[1:], strict=False):
         union = sets[a] | sets[b]
         if union:
             churn.append(1.0 - len(sets[a] & sets[b]) / len(union))

@@ -36,7 +36,6 @@ import multiprocessing as mp
 import sys
 import time
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -445,8 +444,8 @@ def main() -> int:
             continue
         report["results"][name]["paired_vs_base"] = {}
         for split in ("train", "test"):
-            b = dict(zip(keys[("base", split)], nets[("base", split)]))
-            v = dict(zip(keys[(name, split)], nets[(name, split)]))
+            b = dict(zip(keys[("base", split)], nets[("base", split)], strict=False))
+            v = dict(zip(keys[(name, split)], nets[(name, split)], strict=False))
             common = [k for k in v if k in b]
             d = paired_diff([b[k] for k in common], [v[k] for k in common])
             report["results"][name]["paired_vs_base"][split] = d
