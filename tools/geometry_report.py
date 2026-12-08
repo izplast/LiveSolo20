@@ -28,6 +28,7 @@ import statistics as st
 import sys
 import time
 from collections import Counter
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -40,7 +41,7 @@ from geometry_probe import (  # noqa: E402
     simulate,
 )
 
-KY = dt.timezone(dt.timedelta(hours=3))
+KY = ZoneInfo("Europe/Kyiv")
 SINCE = "2026-11-26T07:37"
 HORIZON_MS = 90 * 60 * 1000
 TRAIN_FRAC = 0.70
