@@ -41,7 +41,6 @@ def main(argv=None) -> int:
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
 
-    cache = Path(args.cache)
     out = Path(args.out)
 
     syms: list[str] = []

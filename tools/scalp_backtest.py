@@ -110,7 +110,7 @@ def _random_baseline(ser1, n_trades, side_seq, exit_cfg, rng, pool) -> dict:
         return {"n": 0, "mean": 0.0}
     picks = rng.choice(pool, size=n_trades, replace=True)
     nets = []
-    for i, side in zip(picks, side_seq):
+    for i, side in zip(picks, side_seq, strict=False):
         atr = ser1.natr(14)[i]
         if not np.isfinite(atr) or atr <= 0:
             continue

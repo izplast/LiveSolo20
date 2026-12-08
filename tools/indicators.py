@@ -56,7 +56,7 @@ def _alma(series: List[float], window: int = 5, offset: float = 0.85, sigma: flo
     if w_sum == 0:
         return vals[-1]
     # weights соответствуют индексу 0..n-1, 0 — самый старый
-    alma = sum(v * w for v, w in zip(vals, weights)) / w_sum
+    alma = sum(v * w for v, w in zip(vals, weights, strict=False)) / w_sum
     return alma
 
 
@@ -99,7 +99,6 @@ def compute_achop(candles: List[List[Any]], cycle_part: float = 0.15) -> float |
         # собираем highs/lows/closes для TR
         highs = [float(k[2]) for k in window]
         lows = [float(k[3]) for k in window]
-        closes = [float(k[4]) for k in window]
         # для TR нужен prev_close — берём из предыдущего окна
         tr_sum = 0.0
         # first TR in window needs prev close from before window
@@ -162,7 +161,7 @@ def compute_vwap_dev(candles: List[List[Any]], length: int = 20) -> float | None
     vsum = sum(vol)
     if vsum <= 1e-12:
         return None
-    vwap = sum(t * v for t, v in zip(tp, vol)) / vsum
+    vwap = sum(t * v for t, v in zip(tp, vol, strict=False)) / vsum
     mean = sum(closes) / len(closes)
     var = sum((c - mean) ** 2 for c in closes) / len(closes)
     if var <= 1e-18:
@@ -186,7 +185,7 @@ def compute_highvol_corr(candles: List[List[Any]], window: int = 10) -> float | 
         return None
     mh = sum(hs) / window
     mv = sum(vs) / window
-    cov = sum((h - mh) * (v - mv) for h, v in zip(hs, vs))
+    cov = sum((h - mh) * (v - mv) for h, v in zip(hs, vs, strict=False))
     sh = math.sqrt(sum((h - mh) ** 2 for h in hs))
     sv = math.sqrt(sum((v - mv) ** 2 for v in vs))
     if sh <= 1e-12 or sv <= 1e-12:

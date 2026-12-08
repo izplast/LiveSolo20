@@ -40,7 +40,6 @@ from tools.scalp_strategy import (  # noqa: E402
     BAR_MS,
     TFSeries,
     confirm_sides,
-    load_config,
     sides,
     simulate_trade,
 )
