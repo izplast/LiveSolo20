@@ -1500,11 +1500,19 @@ class DcaBot:
                  # Не исполнилось за таймаут — сигнал пропускается.
                  entry_maker_enabled: bool = False,
                  entry_maker_timeout_sec: float = 60.0,
+                 # Максимальное невыгодное отклонение цены входа от сигнала,
+                 # %. 0 — проверка выключена. Сравниваем цену venue с ценой
+                 # сигнала до выставления ордера: если рынок уже ушёл дальше,
+                 # сигнал пропускаем (EVAA 12.12: +2.53% → убыток −0.48).
+                 max_entry_slippage_pct: float = 0.0,
                  signal_poll_sec: float = 0.5,
                  short_dca_enabled: bool = True,
                  # Лимит одновременных циклов на источник сигналов
                  # ({"midcap": 1, "dmi5": 2}); max_cycles остаётся потолком.
                  max_cycles_per_source: dict[str, int] | None = None,
+                 # Источники, которые только журналируются: ордера не
+                 # выставляются, цикл не создаётся (midcap → paper).
+                 paper_sources: list[str] | None = None,
                  # Сторож API: слепой вход, бэкофф монитора, троттлинг журнала.
                  blind_block_sec: float = 60.0,
                  monitor_backoff_sec: tuple[float, ...] = (15.0, 30.0, 60.0),
@@ -1514,7 +1522,8 @@ class DcaBot:
                  risk_max_consecutive_stops: int = 0,
                  risk_pause_after_stops_min: int = 0,
                  risk_day_reset_utc_hour: int = 0,
-                 risk_max_daily_loss_usdt: float = 0.0) -> None:
+                 risk_max_daily_loss_usdt: float = 0.0,
+                 risk_max_daily_loss_per_symbol_usdt: float = 0.0) -> None:
         self.p = p
         self.bp = bp
         self.client = client
@@ -1535,6 +1544,8 @@ class DcaBot:
         self.max_cycles_per_source: dict[str, int] = {
             str(k): int(v) for k, v in (max_cycles_per_source or {}).items()
             if _f(v) > 0}
+        self.paper_sources: set[str] = {
+            str(x).strip() for x in (paper_sources or []) if str(x).strip()}
         self._unknown_sources_logged: set[str] = set()
         self._known_sources = _KNOWN_SOURCES | set(self.max_cycles_per_source)
         # ── Сторож API ────────────────────────────────────────────────────
@@ -1562,6 +1573,9 @@ class DcaBot:
         # ── лимитный вход вместо маркета (CHANGES.md, предрегистрация) ──
         self.entry_maker_enabled = bool(entry_maker_enabled)
         self.entry_maker_timeout_sec = max(0.0, _f(entry_maker_timeout_sec))
+        # ── лимит невыгодного проскальзывания на входе ────────────────────
+        # 0 — выключено. Сравниваем цену venue с ценой сигнала до входа.
+        self.max_entry_slippage_pct = max(0.0, _f(max_entry_slippage_pct))
         self.signal_poll_sec = max(0.05, _f(signal_poll_sec) or 0.5)
         self.short_dca_enabled = bool(short_dca_enabled)
         self.pnl_retry_sec = 60.0
@@ -1578,9 +1592,13 @@ class DcaBot:
         self.risk_pause_after_stops_min = int(risk_pause_after_stops_min)
         self.risk_day_reset_utc_hour = int(risk_day_reset_utc_hour)
         self.risk_max_daily_loss_usdt = float(risk_max_daily_loss_usdt)
+        self.risk_max_daily_loss_per_symbol_usdt = max(
+            0.0, _f(risk_max_daily_loss_per_symbol_usdt))
         self.risk_consecutive_stops: int = 0
         self.risk_paused_until: int = 0  # мс, 0 = не на паузе
         self.risk_daily_pnl_usdt: float = 0.0
+        # Реализованный PnL текущих суток по каждому символу, USDT.
+        self.risk_symbol_daily_pnl: dict[str, float] = {}
         self.risk_last_reset_date: str = ""  # "YYYY-MM-DD"
         self._offset_seeded = False
         self._load_state()
@@ -1602,6 +1620,12 @@ class DcaBot:
             self.risk_consecutive_stops = int(rg.get("consecutive_stops", 0))
             self.risk_paused_until = int(rg.get("paused_until", 0))
             self.risk_daily_pnl_usdt = float(rg.get("daily_pnl_usdt", 0.0))
+            raw_symbol_pnl = rg.get("symbol_daily_pnl_usdt") or {}
+            if not isinstance(raw_symbol_pnl, dict):
+                raw_symbol_pnl = {}
+            self.risk_symbol_daily_pnl = {
+                str(k): _f(v) for k, v in raw_symbol_pnl.items()
+                if _f(v) != 0.0}
             self.risk_last_reset_date = str(rg.get("last_reset_date", ""))
             self._offset_seeded = True  # offset загружен из файла состояния
         except (OSError, ValueError):
@@ -1617,6 +1641,11 @@ class DcaBot:
                 "consecutive_stops": self.risk_consecutive_stops,
                 "paused_until": self.risk_paused_until,
                 "daily_pnl_usdt": self.risk_daily_pnl_usdt,
+                "symbol_daily_pnl_usdt": {
+                    s: round(v, 4)
+                    for s, v in (getattr(self, "risk_symbol_daily_pnl", {})
+                                 or {}).items()
+                    if abs(v) > 1e-9},
                 "last_reset_date": self.risk_last_reset_date,
             },
         }
@@ -1643,6 +1672,9 @@ class DcaBot:
         today = self._utc_date_key(now_ms)
         if self.risk_last_reset_date != today:
             self.risk_daily_pnl_usdt = 0.0
+            symbol_pnl = getattr(self, "risk_symbol_daily_pnl", None)
+            if isinstance(symbol_pnl, dict):
+                symbol_pnl.clear()
             self.risk_last_reset_date = today
 
     def _update_risk_after_close(self, c: dict, reason: str) -> None:
@@ -1652,12 +1684,36 @@ class DcaBot:
         Тейк: take_profit → сброс счётчика в 0.
         При достижении max_consecutive_stops → пауза на pause_after_stops_min.
         Дневной PnL accumulates; при превышении max_daily_loss_usdt — daily_limit_hit.
+        Дневной PnL по символу accumulates отдельно; при превышении
+        max_daily_loss_per_symbol_usdt — symbol_daily_limit_hit.
         """
         now_ms = int(time.time() * 1000)
         self._risk_reset_if_new_day(now_ms)
 
         pnl = _f(c.get("realized_pnl")) - _f(c.get("fee", 0.0))
         self.risk_daily_pnl_usdt += pnl
+
+        # Дневной PnL по символу: не даёт одному инструменту «съесть» день
+        # серией ре-входов (EVAA 12.12: 7 сделок, −1.62 USDT).
+        symbol = str(c.get("symbol") or "")
+        if symbol:
+            limit = getattr(self, "risk_max_daily_loss_per_symbol_usdt", 0.0)
+            symbol_pnl = getattr(self, "risk_symbol_daily_pnl", None)
+            if not isinstance(symbol_pnl, dict):
+                symbol_pnl = {}
+                self.risk_symbol_daily_pnl = symbol_pnl
+            before = symbol_pnl.get(symbol, 0.0)
+            after = before + pnl
+            symbol_pnl[symbol] = after
+            if limit > 0 and before > -limit and after <= -limit:
+                self.journal.write(
+                    "symbol_daily_limit_hit", symbol=symbol,
+                    daily_pnl_usdt=round(after, 4), limit_usdt=limit,
+                    reset_hour=self.risk_day_reset_utc_hour)
+                logger.warning(
+                    "риск-гард: дневной лимит по %s достигнут "
+                    "(PnL %.2f USDT, лимит %.2f)",
+                    symbol, after, limit)
 
         is_stop = reason in ("exchange_sl", "hard_sl")
         is_tp = reason == "take_profit"
@@ -1907,6 +1963,24 @@ class DcaBot:
             # чтобы такие сигналы не растворялись среди обычных limit.
             self._note_unknown_source(source_raw)
 
+        # ── Paper-источник: журналируем, но не выставляем ордера ──────────
+        # midcap временно переведён в shadow: сигналы и would_filter нужны
+        # для статистики, а реальные входы идут только от dmi5.
+        if source in getattr(self, "paper_sources", set()):
+            if sig_id not in self.processed:
+                would_filter, shadow = self._shadow_fields(sig)
+                self.journal.write(
+                    "signal_paper", signal_id=sig_id, symbol=symbol,
+                    side=side, source=source, source_raw=source_raw,
+                    signal_price=_f(sig.get("price")),
+                    ts_signal=int(sig.get("ts") or recv_ts),
+                    received_ts=recv_ts,
+                    would_filter=would_filter, shadow_filter=shadow)
+                logger.info("сигнал %s %s %s: paper (%s), ордер не выставляется",
+                            symbol, side, sig_id, source)
+                self._mark_processed(sig_id)
+            return
+
         max_age = self._max_age_for(source)
         if max_age > 0:
             # Порог возраста: сигнал устарел, если с ЗАКРЫТИЯ его M1-свечи
@@ -1942,6 +2016,18 @@ class DcaBot:
                          reject_reason="daily_loss_limit",
                          daily_pnl_usdt=round(self.risk_daily_pnl_usdt, 4),
                          limit_usdt=self.risk_max_daily_loss_usdt)
+            return
+        # Дневной лимит убытка по конкретному символу.
+        symbol_limit = getattr(
+            self, "risk_max_daily_loss_per_symbol_usdt", 0.0)
+        symbol_pnl_map = getattr(self, "risk_symbol_daily_pnl", {}) or {}
+        symbol_pnl = symbol_pnl_map.get(symbol, 0.0)
+        if symbol_limit > 0 and symbol_pnl <= -symbol_limit:
+            self._reject(sig_id, "entry_blocked", symbol=symbol,
+                         reject_reason="symbol_daily_loss_limit",
+                         symbol_daily_pnl_usdt=round(symbol_pnl, 4),
+                         limit_usdt=symbol_limit,
+                         reset_hour=self.risk_day_reset_utc_hour)
             return
         if sig_id in self.processed:
             self._reject(sig_id, "duplicate", symbol=symbol)
@@ -2036,11 +2122,13 @@ class DcaBot:
             except Exception:
                 pass  # инструмент недоступен — проверим в _open_cycle
 
+        would_filter, shadow = self._shadow_fields(sig)
         self.journal.write("signal_received", signal_id=sig_id, symbol=symbol,
                            price_mainnet=sig.get("price"),
                            price_venue=sig.get("price_venue") or "bybit_mainnet",
                            price_testnet=pt,
-                           ts_signal=int(sig.get("ts") or recv_ts))
+                           ts_signal=int(sig.get("ts") or recv_ts),
+                           would_filter=would_filter, shadow_filter=shadow)
         logger.info("сигнал %s %s %s (testnet=%.6g)",
                     symbol, side, sig_id, pt or 0.0)
         self._mark_processed(sig_id)
@@ -2110,6 +2198,16 @@ class DcaBot:
         if src not in self._known_sources:
             return "unknown", raw or src
         return src, raw
+
+    @staticmethod
+    def _shadow_fields(sig: dict) -> tuple[Any, Any]:
+        """(would_filter, детали shadow-фильтра) из payload сигнала."""
+        details = sig.get("shadow_filter")
+        if details is None:
+            diag = sig.get("diagnostics")
+            if isinstance(diag, dict):
+                details = diag.get("shadow_filter")
+        return sig.get("would_filter"), details
 
     def _note_unknown_source(self, raw: str) -> None:
         """Отметить сигнал с нераспознанным источником (один раз на значение).
@@ -2210,17 +2308,44 @@ class DcaBot:
                         symbol, self.p.leverage)
         logger.info("плечо %s → %s", symbol, self.p.leverage)
 
+    @staticmethod
+    def _entry_slippage_pct(side: str, signal_price: float,
+                            venue_price: float) -> float:
+        """Невыгодное отклонение venue-цены от сигнала, %.
+
+        Положительное значение = вход хуже сигнала (Buy дороже, Sell дешевле).
+        Отрицательное = рынок дал лучшую цену, такой вход не блокируем.
+        """
+        if signal_price <= 0 or venue_price <= 0:
+            return 0.0
+        if side == "Buy":
+            return (venue_price - signal_price) / signal_price * 100.0
+        return (signal_price - venue_price) / signal_price * 100.0
+
     def _open_cycle(self, sig: dict, recv_ts: int) -> None:
         symbol = str(sig["symbol"])
         side = str(sig["side"])
         sig_id = str(sig["signal_id"])
         now = int(time.time() * 1000)
         pt = self._testnet_price(symbol)
-        ref = pt or _f(sig.get("price"))
+        sig_price = _f(sig.get("price"))
+        ref = pt or sig_price
         if ref <= 0:
             self._reject(sig_id, "error", symbol=symbol,
                          reason_detail="нет цены для расчёта размера входа")
             return
+        # ── лимит проскальзывания до входа: не догоняем уже ушедшую цену ──
+        slippage_limit = getattr(self, "max_entry_slippage_pct", 0.0)
+        if slippage_limit > 0 and pt is not None and sig_price > 0:
+            slip = self._entry_slippage_pct(side, sig_price, pt)
+            if slip > slippage_limit:
+                self._reject(
+                    sig_id, "entry_blocked", symbol=symbol,
+                    reject_reason="entry_slippage",
+                    signal_price=sig_price, venue_price=pt,
+                    slippage_pct=round(slip, 4),
+                    limit_pct=slippage_limit)
+                return
         info = self._instrument(symbol)
         if info is None:
             self._reject(sig_id, "exchange_limits", symbol=symbol,
@@ -2233,7 +2358,6 @@ class DcaBot:
             return
         # ── жёсткая валидация лота относительно текущей цены (1114/906) ──
         # Проверка расхождения цен повторно (на случай прямого вызова _open_cycle)
-        sig_price = _f(sig.get("price"))
         div_reason = _price_divergence_reason(sig_price, ref if pt else None, threshold=5.0)
         # Если ref взят из signal_price (pt отсутствует), сравнение не нужно
         if pt is not None:
@@ -2278,6 +2402,8 @@ class DcaBot:
             "natr": _diag_float(sig, "natr"),
             "adx_at_entry": _diag_float(sig, "adx"),
             "vol_ratio_at_entry": _f(sig.get("volume_ratio")),
+            "would_filter": sig.get("would_filter"),
+            "shadow_filter": self._shadow_fields(sig)[1],
             "open_ts": recv_ts,
             "signal_ts": int(sig.get("ts") or recv_ts),
             "signal_price": _f(sig.get("price") or ref),
@@ -3247,6 +3373,41 @@ class DcaBot:
         return ("110017" in text or "current position is zero" in text
                 or "for zero position" in text)
 
+    @staticmethod
+    def _looks_like_tp_link(link: str) -> bool:
+        """orderLinkId вида SYMBOL_..._tp1 — это TP-лимитка, а не stop."""
+        link = str(link or "")
+        if not link:
+            return False
+        tail = link.rsplit("_", 1)[-1].lower()
+        return tail == "tp" or (tail.startswith("tp") and tail[2:].isdigit())
+
+    def _tp_exit_fallback(self, c: dict, actual: dict | None = None,
+                          hist: dict | None = None) -> str | None:
+        """Распознать TP-лимитку, у которой stopOrderType пустой.
+
+        Обычная reduce-only TP-лимитка не является условным stop-ордером,
+        поэтому Bybit отдаёт stopOrderType="" — в отличие от SL/TP-стопа.
+        При reconcile после сбоя API штатный _on_fill(role="tp") не
+        срабатывает, и без этого fallback причина теряется как
+        unknown_exchange. Сначала смотрим orderLinkId, затем цену выхода.
+        """
+        hist = hist or {}
+        actual = actual or {}
+        link = str(hist.get("orderLinkId") or hist.get("order_link_id")
+                   or actual.get("order_link_id") or "")
+        tp_link = str(c.get("tp_link") or "")
+        if link and (link == tp_link or self._looks_like_tp_link(link)):
+            return "take_profit"
+        tp_price = _f(c.get("tp_price"))
+        exit_price = _f(actual.get("exit_price") or c.get("exit_price"))
+        if tp_price > 0 and exit_price > 0:
+            tick = _f(c.get("tick_size"))
+            tol = tick if tick > 0 else max(1e-9, tp_price * 1e-9)
+            if abs(exit_price - tp_price) <= tol:
+                return "take_profit"
+        return None
+
     def _exchange_exit_reason(self, c: dict,
                               default: str = "unknown_exchange",
                               *, actual: dict | None = None) -> str:
@@ -3270,6 +3431,9 @@ class DcaBot:
             return "exchange_sl"
         if "takeprofit" in sot or "take_profit" in sot:
             return "take_profit"
+        tp_reason = self._tp_exit_fallback(c, actual, hist)
+        if tp_reason:
+            return tp_reason
         if hist:
             return default
 
@@ -3524,7 +3688,9 @@ class DcaBot:
                                       side=c["side"], qty=_f(c.get("qty")),
                                       notional=_f(c.get("qty") * c.get("avg_entry", 0)),
                                       stop_level=c.get("stop_level"),
-                                      avg_price=c.get("avg_entry"))
+                                      avg_price=c.get("avg_entry"),
+                                      would_filter=c.get("would_filter"),
+                                      shadow_filter=c.get("shadow_filter"))
             logger.info("вход %s %s x%.6g @%.6g", c["symbol"], c["side"],
                         qty, price)
             self._after_position_change(c, now)
@@ -3964,7 +4130,9 @@ class DcaBot:
                                               or "fills"),
                                   adx_at_entry=c.get("adx_at_entry"),
                                   vol_ratio_at_entry=c.get(
-                                      "vol_ratio_at_entry"))
+                                      "vol_ratio_at_entry"),
+                                  would_filter=c.get("would_filter"),
+                                  shadow_filter=c.get("shadow_filter"))
         logger.info("цикл %s закрыт: %s pnl=%s", c["symbol"], reason,
                     "missing" if missing else f"{pnl:.4f}")
         for key in ("pnl_pending", "pnl_retry_at", "pnl_retry_reason",
@@ -4557,6 +4725,13 @@ def main(argv: list[str] | None = None) -> int:
         except (TypeError, ValueError):
             logger.warning("max_cycles_per_source: %r=%r не число — игнор",
                            _k, _v)
+    # Paper-источники: сигналы пишутся в журнал, но не превращаются в ордера.
+    paper_raw = bot_section.get("paper_sources") or []
+    if isinstance(paper_raw, str):
+        paper_raw = [x.strip() for x in paper_raw.split(",") if x.strip()]
+    if not isinstance(paper_raw, (list, tuple)):
+        paper_raw = []
+    paper_sources = [str(x).strip() for x in paper_raw if str(x).strip()]
     # Возраст сигнала: fallback + порог по источникам (dmi5 тикает медленнее).
     age_fallback = int(_f(bot_section.get("max_signal_age_sec")
                           if bot_section.get("max_signal_age_sec") is not None
@@ -4639,13 +4814,17 @@ def main(argv: list[str] | None = None) -> int:
         exit_force_after_sec=_f(dca_raw.get("exit_force_after_sec") or 180),
         entry_maker_enabled=bool(dca_raw.get("entry_maker_enabled", False)),
         entry_maker_timeout_sec=_f(dca_raw.get("entry_maker_timeout_sec") or 60),
+        max_entry_slippage_pct=_f(dca_raw.get("max_entry_slippage_pct") or 0),
         short_dca_enabled=bool(dca_raw.get("short_dca_enabled", True)),
         max_cycles_per_source=max_cycles_per_source,
+        paper_sources=paper_sources,
         signal_poll_sec=_f(bot_section.get("signal_poll_sec") or 0.5),
         risk_max_consecutive_stops=int(_f(rg_raw.get("max_consecutive_stops") or 0)),
         risk_pause_after_stops_min=int(_f(rg_raw.get("pause_after_stops_min") or 0)),
         risk_day_reset_utc_hour=int(_f(rg_raw.get("day_reset_utc_hour") or 0)),
         risk_max_daily_loss_usdt=_f(rg_raw.get("max_daily_loss_usdt") or 0),
+        risk_max_daily_loss_per_symbol_usdt=_f(
+            rg_raw.get("max_daily_loss_per_symbol_usdt") or 0),
     )
     logger.info("лимиты циклов: всего %d, по источникам %s; возраст сигнала: %s",
                 bp.max_cycles,
@@ -4654,11 +4833,18 @@ def main(argv: list[str] | None = None) -> int:
                 ", ".join(f"{k}={v}с" for k, v in
                           sorted(bot.max_signal_age_per_source.items()))
                 + f", прочие={bot.max_signal_age or 'выкл'}с")
+    logger.info("paper-источники: %s",
+                ", ".join(sorted(bot.paper_sources)) or "нет")
     logger.info("вход: %s", (
         f"PostOnly-лимитка по цене сигнала, таймаут "
         f"{bot.entry_maker_timeout_sec:.0f} с (не исполнилось — пропуск)"
         if bot.entry_maker_enabled and bot.entry_maker_timeout_sec > 0
         else "маркет IOC"))
+    logger.info("лимит проскальзывания входа: %s; дневной лимит на символ: %s",
+                f"{bot.max_entry_slippage_pct:g}%" if bot.max_entry_slippage_pct > 0
+                else "выкл",
+                f"{bot.risk_max_daily_loss_per_symbol_usdt:g} USDT"
+                if bot.risk_max_daily_loss_per_symbol_usdt > 0 else "выкл")
     logger.info("сторож API: слепой вход при деградации монитора %s с "
                 "(проверка пробой не реже 1/%s с); бэкофф монитора %s; "
                 "журнал ошибок не чаще 1/%s с",

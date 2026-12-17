@@ -66,6 +66,8 @@ except ImportError:
     minute_factor_gates = None  # type: ignore
     HAS_FACTOR_GATES = False
 
+from tools.shadow_filter import evaluate_shadow
+
 # --- websockets (обязателен для WS-режима) ---
 try:
     import websockets
@@ -1412,6 +1414,20 @@ class MidcapScreener:
         self._last_rejected_examples = rejected_examples  # type: ignore
         return natr_no_trend, natr_total
 
+    async def _shadow_flags(self, sig: Signal) -> dict:
+        """Shadow-фильтр по 5m: только флаг для журнала, без блокировки."""
+        try:
+            bars = await asyncio.wait_for(
+                asyncio.to_thread(fetch_klines_rest, BYBIT_REST,
+                                  sig.symbol, "5", 60),
+                timeout=5.0)
+            return evaluate_shadow(bars, sig.side)
+        except Exception as exc:  # noqa: BLE001 — наблюдение не должно мешать
+            return {
+                "would_filter": None,
+                "shadow_filter": {"error": str(exc)[:200]},
+            }
+
     async def _emit_signal(self, sig: Signal):
         # защита от дублей в пределах минуты — сигнал определяется ts_ms+symbol
         async with self._lock:
@@ -1463,6 +1479,7 @@ class MidcapScreener:
                     pass
         except Exception:
             diagnostics = None
+        shadow = await self._shadow_flags(sig)
         try:
             signal_id = f"{sig.symbol}:1:{sig.ts_ms}"
             sig_payload = {
@@ -1476,6 +1493,7 @@ class MidcapScreener:
                 "volume_ratio": sig.volume_ratio,
                 "source": SOURCE,
             }
+            sig_payload.update(shadow)
             if diagnostics:
                 sig_payload["diagnostics"] = diagnostics
             if self.journal is not None:

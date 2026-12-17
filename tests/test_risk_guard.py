@@ -265,6 +265,101 @@ def test_risk_guard_config_defaults():
           getattr(bot, "risk_day_reset_utc_hour", 0) == 0)
     check("дефолт max_daily_loss_usdt = 0",
           getattr(bot, "risk_max_daily_loss_usdt", 0) == 0)
+    check("дефолт max_daily_loss_per_symbol_usdt = 0",
+          getattr(bot, "risk_max_daily_loss_per_symbol_usdt", 0) == 0)
+    check("дефолт symbol_daily_pnl пуст",
+          getattr(bot, "risk_symbol_daily_pnl", None) == {})
+
+
+def test_symbol_daily_loss_limit_blocks_only_symbol():
+    """Дневной лимит убытка по EVAA блокирует EVAA, но не другие символы."""
+    p = E.DcaParams(entry_usdt=20.0, max_docups=1, multiplier=2.0,
+                    stop_pct=2.5, sl_atr_mult=0.0)
+    bot = make_bot(p=p)
+    bot.max_signal_age = 0
+    bot.risk_max_consecutive_stops = 0
+    bot.risk_max_daily_loss_usdt = 999.0
+    bot.risk_max_daily_loss_per_symbol_usdt = 0.8
+    bot.risk_day_reset_utc_hour = 0
+    bot.risk_last_reset_date = _utc_date_hour(int(time.time() * 1000), 0)
+
+    _closed_cycle(bot, symbol="EVAAUSDT", pnl=-0.5, reason="exchange_sl")
+    _closed_cycle(bot, symbol="EVAAUSDT", pnl=-0.5, reason="exchange_sl")
+    check("symbol PnL EVAA ≈ -1.1",
+          abs(bot.risk_symbol_daily_pnl.get("EVAAUSDT", 0.0) + 1.1) < 1e-9,
+          bot.risk_symbol_daily_pnl)
+    hit = [kw for n, a, kw in bot.journal.rows
+           if n == "write" and a and a[0] == "symbol_daily_limit_hit"]
+    check("журнал: symbol_daily_limit_hit", len(hit) == 1, hit)
+
+    now = int(time.time() * 1000)
+    sig_ev = _make_signal(symbol="EVAAUSDT", ts_ms=now)
+    bot._handle_signal(sig_ev, now)
+    rej = [kw for n, a, kw in bot.journal.rows
+           if n == "write" and a and a[0] == "signal_rejected"
+           and kw.get("signal_id") == sig_ev["signal_id"]]
+    check("EVAA: отказ по символу", len(rej) == 1, rej)
+    if rej:
+        check("EVAA: reason=entry_blocked",
+              rej[0].get("reason") == "entry_blocked", rej[0])
+        check("EVAA: reject_reason=symbol_daily_loss_limit",
+              rej[0].get("reject_reason") == "symbol_daily_loss_limit", rej[0])
+        check("EVAA: symbol_daily_pnl≈-1.1",
+              abs((rej[0].get("symbol_daily_pnl_usdt") or 0) + 1.1) < 1e-9,
+              rej[0].get("symbol_daily_pnl_usdt"))
+        check("EVAA: limit=0.8", rej[0].get("limit_usdt") == 0.8,
+              rej[0].get("limit_usdt"))
+
+    sig_other = _make_signal(symbol="TSTUSDT", ts_ms=now + 1)
+    bot._handle_signal(sig_other, now + 1)
+    other_rej = [kw for n, a, kw in bot.journal.rows
+                 if n == "write" and a and a[0] == "signal_rejected"
+                 and kw.get("signal_id") == sig_other["signal_id"]
+                 and kw.get("reject_reason") == "symbol_daily_loss_limit"]
+    check("TSTUSDT: лимит EVAA не блокирует", other_rej == [], other_rej)
+
+
+def test_symbol_daily_limit_resets_next_day():
+    """Сброс суток очищает и общий, и символьный дневной PnL."""
+    p = E.DcaParams(entry_usdt=20.0, max_docups=1, multiplier=2.0,
+                    stop_pct=2.5, sl_atr_mult=0.0)
+    bot = make_bot(p=p)
+    bot.risk_max_daily_loss_per_symbol_usdt = 0.8
+    bot.risk_day_reset_utc_hour = 0
+    bot.risk_last_reset_date = _utc_date_hour(int(time.time() * 1000), 0)
+    _closed_cycle(bot, symbol="EVAAUSDT", pnl=-0.5, reason="exchange_sl")
+    check("до сброса: EVAA в словаре",
+          bot.risk_symbol_daily_pnl.get("EVAAUSDT", 0) < 0,
+          bot.risk_symbol_daily_pnl)
+    bot.risk_last_reset_date = "2000-01-01"
+    bot._risk_reset_if_new_day(int(time.time() * 1000))
+    check("после сброса: словарь пуст", bot.risk_symbol_daily_pnl == {},
+          bot.risk_symbol_daily_pnl)
+    check("после сброса: daily_pnl=0", bot.risk_daily_pnl_usdt == 0,
+          bot.risk_daily_pnl_usdt)
+
+
+def test_symbol_daily_pnl_persists():
+    """Символьный дневной PnL сохраняется и восстанавливается из стейта."""
+    state_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "_tmp_symbol_risk_state.json")
+    if os.path.exists(state_path):
+        os.remove(state_path)
+    p = E.DcaParams(entry_usdt=20.0, max_docups=1, multiplier=2.0,
+                    stop_pct=2.5, sl_atr_mult=0.0)
+    bot = make_bot(p=p, state_path=state_path)
+    bot.risk_max_daily_loss_per_symbol_usdt = 0.8
+    bot.risk_last_reset_date = _utc_date_hour(int(time.time() * 1000), 0)
+    _closed_cycle(bot, symbol="EVAAUSDT", pnl=-0.5, reason="exchange_sl")
+    bot._save_state()
+
+    bot2 = make_bot(p=p, state_path=state_path)
+    bot2.risk_max_daily_loss_per_symbol_usdt = 0.8
+    bot2._load_state()
+    check("после рестарта: EVAA PnL восстановлен",
+          abs(bot2.risk_symbol_daily_pnl.get("EVAAUSDT", 0.0) + 0.55) < 1e-9,
+          bot2.risk_symbol_daily_pnl)
+    os.remove(state_path)
 
 
 def test_hard_sl_counts_as_stop():
@@ -364,6 +459,9 @@ def main() -> int:
     test_daily_loss_limit_blocks_entry()
     test_state_persistence_across_restart()
     test_risk_guard_config_defaults()
+    test_symbol_daily_loss_limit_blocks_only_symbol()
+    test_symbol_daily_limit_resets_next_day()
+    test_symbol_daily_pnl_persists()
     test_hard_sl_counts_as_stop()
     test_pause_rearms_after_expiry()
     test_active_pause_not_extended()

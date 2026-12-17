@@ -51,6 +51,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tools.scalp_strategy import BAR_MS, TFSeries, signal_candidates  # noqa: E402
+from tools.shadow_filter import evaluate_shadow_values  # noqa: E402
 
 API = "https://api.bybit.com"
 DEFAULT_CONFIG = ROOT / "config" / "scalp.yml"
@@ -295,7 +296,18 @@ def _payload(sym: str, rank: int, ser1: TFSeries, ser5: TFSeries, i: int,
         except Exception:  # noqa: BLE001
             pass
     vr = float(ser1.vol_ratio(20)[i])
-    return {
+    # Shadow-фильтр только пишется в журнал; вход не блокируется.
+    if j is not None:
+        shadow = evaluate_shadow_values(
+            ser5.high[:j + 1].tolist(), ser5.low[:j + 1].tolist(),
+            ser5.close[:j + 1].tolist(),
+            "Buy" if side > 0 else "Sell", di_period=dmi_period)
+    else:
+        shadow = {
+            "would_filter": None,
+            "shadow_filter": {"error": "no_htf_bar"},
+        }
+    payload = {
         "signal_id": f"{sym}:{SOURCE}:{ts_ms}",
         "symbol": sym,
         "side": "Buy" if side > 0 else "Sell",
@@ -307,6 +319,8 @@ def _payload(sym: str, rank: int, ser1: TFSeries, ser5: TFSeries, i: int,
         "source": SOURCE,
         "diagnostics": diag,
     }
+    payload.update(shadow)
+    return payload
 
 
 def candidates_new(ser1: TFSeries, ser5: TFSeries, cfg: dict, *,
