@@ -3336,6 +3336,10 @@ class DcaBot:
         reason = str(c.get("pnl_retry_reason")
                      or c.get("close_reason") or "unknown_exchange")
         if actual is not None and actual.get("net") is not None:
+            # Причина могла быть заморожена как unknown_exchange до прихода
+            # авторитетного closed-pnl/истории — пересчитываем её.
+            reason = self._exchange_exit_reason(c, default=reason,
+                                                actual=actual)
             self._apply_exchange_close(c, actual)
             self._finalize_close(c, reason)
             return
@@ -3408,6 +3412,29 @@ class DcaBot:
                 return "take_profit"
         return None
 
+    def _sl_exit_fallback(self, c: dict, actual: dict | None = None) -> str | None:
+        """Распознать биржевой стоп при пустом stopOrderType.
+
+        Стоп через trading-stop (position stopLoss) после сбоя API может
+        прийти в closed-pnl/executions без stopOrderType. Если цена выхода
+        уже за stop_level (для Buy — не выше, для Sell — не ниже), это
+        exchange_sl. TP-fallback проверяется раньше, поэтому не конфликтует.
+        """
+        if not c.get("stop_armed"):
+            return None
+        stop_level = _f(c.get("stop_level"))
+        exit_price = _f((actual or {}).get("exit_price") or c.get("exit_price"))
+        if stop_level <= 0 or exit_price <= 0:
+            return None
+        tick = _f(c.get("tick_size"))
+        tol = tick if tick > 0 else max(1e-9, stop_level * 1e-9)
+        side = c.get("side")
+        if side == "Buy" and exit_price <= stop_level + tol:
+            return "exchange_sl"
+        if side == "Sell" and exit_price >= stop_level - tol:
+            return "exchange_sl"
+        return None
+
     def _exchange_exit_reason(self, c: dict,
                               default: str = "unknown_exchange",
                               *, actual: dict | None = None) -> str:
@@ -3434,6 +3461,9 @@ class DcaBot:
         tp_reason = self._tp_exit_fallback(c, actual, hist)
         if tp_reason:
             return tp_reason
+        sl_reason = self._sl_exit_fallback(c, actual)
+        if sl_reason:
+            return sl_reason
         if hist:
             return default
 
